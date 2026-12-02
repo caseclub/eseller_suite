@@ -42,6 +42,8 @@ from .amazon_repository import _sp_get, AmazonRepository
 from urllib.parse import urlencode
 
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from erpnext.stock.doctype.batch.batch import get_batch_qty
 from erpnext.stock.stock_ledger import NegativeStockError
@@ -84,10 +86,102 @@ INBOUND_DEBT_TIMEZONE = "America/Los_Angeles"
 INBOUND_DEBT_WINDOW_START_SECONDS = 6 * 60 * 60
 INBOUND_DEBT_WINDOW_END_SECONDS = 8 * 60 * 60
 INBOUND_DEBT_QTY_TOLERANCE = 1e-6
+INBOUND_DEBT_ORIGIN_DECISION = (
+    "Set ERP Amazon FBA Inbound quantities to the remaining protected "
+    "inbound targets after transfers"
+)
 INBOUND_DEBT_SOURCE_FIELD = "custom_amazon_inbound_debt_source_id"
 INBOUND_DEBT_LOCK_KEY = "amazon_fba_historical_inbound_debt_cleanup"
 INBOUND_DEBT_LOCK_TIMEOUT_SECONDS = 60 * 60
 MAX_INBOUND_DEBT_FAILURE_EXAMPLES = 10
+
+
+_SYNC_ERROR_LOG_TITLE = "Amazon FBA Inventory Sync"
+_SYNC_ERROR_LOG_MAX_BYTES = 48000
+_SYNC_ERROR_SECTIONS = ContextVar("amazon_fba_sync_error_sections", default=None)
+
+
+def _sync_error_section(message, title):
+    try:
+        sections = _SYNC_ERROR_SECTIONS.get()
+        if sections is None:
+            # Standalone callers (including the separate 10 p.m. request).
+            frappe.log_error(title=title, message=message)
+        elif message:
+            sections.append((title, str(message)))
+    except Exception:
+        # Logging is diagnostic; it must not alter inventory or promo outcomes.
+        try:
+            frappe.logger().warning("%s: %s", title, message)
+        except Exception:
+            pass
+
+
+def _sync_error_parts(run_id, status, sections, max_bytes=_SYNC_ERROR_LOG_MAX_BYTES):
+    header = f"Run ID: {run_id} | {status}\n"
+    body = "\n\n".join(f"=== {title} ===\n{message}" for title, message in sections)
+    if len((header + body).encode("utf-8")) <= max_bytes:
+        return [header + body]
+    # Reserve the full numbered header before splitting. Split at line breaks
+    # where practical, but don't lose even a single oversized UTF-8 line.
+    budget = max_bytes - len((header + "Part 0000000000 of 0000000000\n").encode("utf-8"))
+    if budget < 4:
+        raise ValueError("Sync error log header exceeds byte budget")
+    data = body.encode("utf-8")
+    chunks = []
+    start = 0
+    while start < len(data):
+        end = min(start + budget, len(data))
+        if end < len(data):
+            while data[end] & 0xC0 == 0x80:
+                end -= 1
+            line_end = data.rfind(b"\n", start + budget // 2, end)
+            if line_end >= 0:
+                end = line_end + 1
+        chunks.append(data[start:end].decode("utf-8"))
+        start = end
+    if len(chunks) >= 10 ** 10:
+        raise ValueError("Too many sync error log parts")
+    return [header + f"Part {index} of {len(chunks)}\n" + chunk
+            for index, chunk in enumerate(chunks, 1)]
+
+
+@contextmanager
+def _sync_error_scope():
+    if _SYNC_ERROR_SECTIONS.get() is not None:
+        yield
+        return
+    sections = []
+    token = _SYNC_ERROR_SECTIONS.set(sections)
+    aborted = True
+    try:
+        yield
+        aborted = False
+    finally:
+        _SYNC_ERROR_SECTIONS.reset(token)
+        if sections:
+            try:
+                run_id = uuid.uuid4().hex
+                status = "Aborted" if aborted else "Finished"
+                parts = _sync_error_parts(run_id, status, sections)
+                for index, part in enumerate(parts, 1):
+                    title = _SYNC_ERROR_LOG_TITLE
+                    if len(parts) > 1:
+                        title += f" (part {index}/{len(parts)})"
+                    try:
+                        # No commit/rollback here; deferred insert is preferred
+                        # for failures where the caller may roll back.
+                        frappe.log_error(title=title, message=part, defer_insert=aborted)
+                    except Exception:
+                        try:
+                            frappe.logger().warning("%s\n%s", title, part)
+                        except Exception:
+                            pass
+            except Exception:
+                try:
+                    frappe.logger().warning("Unable to package Amazon sync log: %s", sections)
+                except Exception:
+                    pass
 
 
 def _sp_response_data(response):
@@ -599,7 +693,7 @@ def _load_daily_manage_inventory_sources(settings, *, report_date=None):
         if today_time is not None and yesterday_time is not None:
             hours_apart = (today_time - yesterday_time).total_seconds() / 3600.0
             if not 20 <= hours_apart <= 28:
-                frappe.log_error(
+                _sync_error_section(
                     f"Strict calendar-date MYI reports are {hours_apart:.2f} hours apart. "
                     f"The calendar-date/{MYI_REPORT_REQUEST_HOUR:02d}:00 Pacific selection remains authoritative.\n"
                     f"TODAY={today_source['report'].get('reportId')} "
@@ -1363,7 +1457,7 @@ def _log_degraded_asins(lines):
     if omitted_count:
         log_lines.append(f"{omitted_count} additional ASINs omitted")
 
-    frappe.log_error(
+    _sync_error_section(
         "\n".join(log_lines),
         "FBA MYI Per-ASIN Degraded Protection",
     )
@@ -1400,7 +1494,7 @@ def _log_daily_report_errors(today_source, yesterday_source, reports, mode_by_as
                 f"{source['error'] or 'unavailable'}"
             )
     issue_text = "\n".join(issue_lines)
-    frappe.log_error(
+    _sync_error_section(
         f"{issue_text}\n"
         f"Discovered candidates: {_report_candidate_summary(reports)}\n"
         f"Per-ASIN operating modes: {dict(mode_counts)}",
@@ -3024,7 +3118,7 @@ def _log_temporary_consolidated_fallbacks_and_failures(
                 f"Document-name per-group limit: {MAX_DOCUMENT_NAMES_PER_GROUP}",
             ]
         )
-        frappe.log_error(
+        _sync_error_section(
             "\n".join(lines),
             "amazon sync temporary consolidated fallback and failure log",
         )
@@ -3620,7 +3714,7 @@ def _inbound_debt_system_naive(local_value):
     return local_value.astimezone(system_tz).replace(tzinfo=None)
 
 
-def _inbound_debt_creation_in_window(local_creation, today, days):
+def _inbound_debt_creation_in_window(local_creation, today, days, *, verified_sync_origin=False):
     age_days = (today - local_creation.date()).days
     seconds = (
         local_creation.hour * 60 * 60
@@ -3629,9 +3723,8 @@ def _inbound_debt_creation_in_window(local_creation, today, days):
     )
     return (
         1 <= age_days <= days
-        and INBOUND_DEBT_WINDOW_START_SECONDS
-        <= seconds
-        < INBOUND_DEBT_WINDOW_END_SECONDS
+        and (verified_sync_origin or
+             INBOUND_DEBT_WINDOW_START_SECONDS <= seconds < INBOUND_DEBT_WINDOW_END_SECONDS)
     )
 
 
@@ -3892,6 +3985,22 @@ def _inbound_debt_history_rows(doctype, **kwargs):
     return rows
 
 
+def _historical_inbound_origin_comments():
+    # The existing sync explanation starts with this exact machine marker and
+    # decision. This also picks up prior evening runs without migrating ERP
+    # schema or treating arbitrary evening Stock Reconciliations as debt.
+    prefix = RECONCILIATION_EXPLANATION_MARKER + "<pre>Decision: " + INBOUND_DEBT_ORIGIN_DECISION
+    comments = _inbound_debt_history_rows("Comment", filters={
+        "reference_doctype": "Stock Reconciliation", "comment_type": "Comment",
+        "content": ["like", prefix + "%"],
+    }, fields=["reference_name", "content"])
+    matches = defaultdict(int)
+    for comment in comments:
+        if str(comment.get("content") or "").startswith(prefix + "\n") and comment.get("reference_name"):
+            matches[comment["reference_name"]] += 1
+    return {source for source, count in matches.items() if count == 1}
+
+
 def _discover_historical_inbound_debt(company, inbound_wh, prep_wh):
     """Reconstruct original debt, linked repayments, and manual FIFO credits."""
     debt_tz = ZoneInfo(INBOUND_DEBT_TIMEZONE)
@@ -3909,6 +4018,7 @@ def _discover_historical_inbound_debt(company, inbound_wh, prep_wh):
         filters=[["docstatus", "=", 1], ["company", "=", company],
                  ["creation", "<", today_start]],
         fields=["name", "creation"], order_by="creation asc, name asc")
+    verified_sync_origins = _historical_inbound_origin_comments()
     originals = {}
     for row in original_rows:
         local_creation = _inbound_debt_local_datetime(row.creation)
@@ -3916,6 +4026,7 @@ def _discover_historical_inbound_debt(company, inbound_wh, prep_wh):
             local_creation,
             today,
             max((today - local_creation.date()).days, INBOUND_DEBT_LOOKBACK_DAYS),
+            verified_sync_origin=row.name in verified_sync_origins,
         ):
             continue
         originals[row.name] = {
@@ -3926,8 +4037,9 @@ def _discover_historical_inbound_debt(company, inbound_wh, prep_wh):
     # Child metadata only selects relevant vouchers; all selected movements
     # still require the established document + uncancelled SLE proof below.
     recent_ids = {name for name, info in originals.items()
-                  if _inbound_debt_creation_in_window(info["created_at"], today,
-                                                      INBOUND_DEBT_LOOKBACK_DAYS)}
+                  if _inbound_debt_creation_in_window(
+                      info["created_at"], today, INBOUND_DEBT_LOOKBACK_DAYS,
+                      verified_sync_origin=name in verified_sync_origins)}
     relevant_items = set()
     for names in _inbound_debt_chunks(sorted(recent_ids)):
         rows = _inbound_debt_history_rows("Stock Reconciliation Item",
@@ -4112,6 +4224,7 @@ def _discover_historical_inbound_debt(company, inbound_wh, prep_wh):
             bucket["created_at"],
             today,
             INBOUND_DEBT_LOOKBACK_DAYS,
+            verified_sync_origin=bucket["source_id"] in verified_sync_origins,
         )
 
     draft_repayments_by_source = defaultdict(list)
@@ -6550,10 +6663,7 @@ def process_inbound_inventory(asin_inbound, settings, diagnostics=None, audit_co
         "Align source-warehouse Bin valuation with the Item valuation before "
         "transfer; no quantity change"
     )
-    inbound_reconciliation_purpose = (
-        "Set ERP Amazon FBA Inbound quantities to the remaining protected "
-        "inbound targets after transfers"
-    )
+    inbound_reconciliation_purpose = INBOUND_DEBT_ORIGIN_DECISION
 
     if DEBUG: print(f"[DEBUG] Starting inbound inventory processing for warehouse: {inbound_wh}")
 
@@ -7270,7 +7380,7 @@ def process_inbound_inventory(asin_inbound, settings, diagnostics=None, audit_co
                         getattr(locals().get("source_sr"), "name", None),
                         state.get(request_key, 0),
                     )
-                frappe.log_error(
+                _sync_error_section(
                     frappe.get_traceback(),
                     f"{source_label} Stock Reconciliation Error",
                 )
@@ -7596,7 +7706,7 @@ def process_inbound_inventory(asin_inbound, settings, diagnostics=None, audit_co
                         "Aggregated Stock Entry cleanup failed: "
                         + _concise_inventory_exception(cleanup_exc),
                     )
-                    frappe.log_error(
+                    _sync_error_section(
                         frappe.get_traceback(), "Stock Entry Cleanup Error"
                     )
             if cleanup_succeeded:
@@ -7620,11 +7730,11 @@ def process_inbound_inventory(asin_inbound, settings, diagnostics=None, audit_co
                         getattr(se, "name", None),
                     )
             if isinstance(exc, NegativeStockError):
-                frappe.log_error(
+                _sync_error_section(
                     submit_traceback, "Stock Entry NegativeStockError"
                 )
             else:
-                frappe.log_error(submit_traceback, "Stock Entry Submit Error")
+                _sync_error_section(submit_traceback, "Stock Entry Submit Error")
 
     # Second pass: collect reconciliations where qty doesn't match
     reconcile_items = []
@@ -7696,7 +7806,7 @@ def process_inbound_inventory(asin_inbound, settings, diagnostics=None, audit_co
             "46",
             "The Inbound zero-out guard blocked reconciliation rows",
         )
-        frappe.log_error(
+        _sync_error_section(
             f"Skipping inbound zero-out for {inbound_wh}: "
             f"{len(inbound_zero_candidates)}/{inbound_total_stocked} stocked Amazon items "
             f"unreported (> {MAX_ZERO_OUT_FRACTION:.0%}); treating as partial API pull.",
@@ -7819,7 +7929,7 @@ def process_inbound_inventory(asin_inbound, settings, diagnostics=None, audit_co
                 }),
                 reconciliation_metrics=inbound_reconciliation_metrics,
             )
-            frappe.log_error(frappe.get_traceback(), "Inbound Stock Reconciliation Error")
+            _sync_error_section(frappe.get_traceback(), "Inbound Stock Reconciliation Error")
             raise
 
 # ──────────────────────────────────────────
@@ -8240,8 +8350,11 @@ def _report_suspected_orphaned_prep(settings, cleanup_lines=None):
             lines.extend("SCAN ERROR: " + error for error in report["errors"])
             # Include headers in the byte budget and split oversized individual
             # lines without losing characters or cutting a UTF-8 code point.
-            for message in _orphan_report_pages(header, lines):
-                frappe.log_error(message=message, title=PREP_ORPHAN_LOG_TITLE)
+            if _SYNC_ERROR_SECTIONS.get() is not None:
+                _sync_error_section("\n".join(header + lines), PREP_ORPHAN_LOG_TITLE)
+            else:
+                for message in _orphan_report_pages(header, lines):
+                    _sync_error_section(message, PREP_ORPHAN_LOG_TITLE)
     except Exception as exc:
         report["errors"].append("Could not publish Prep aging log: " + str(exc))
     return report
@@ -8603,6 +8716,11 @@ def _process_orphan_cleanup(settings, diagnostics):
 
 
 def process_fba_inventory(*, report_date=None):
+    with _sync_error_scope():
+        return _process_fba_inventory(report_date=report_date)
+
+
+def _process_fba_inventory(*, report_date=None):
     settings = None
     temporary_log_inputs = None
     inbound_flow_diagnostics = None
@@ -8674,7 +8792,7 @@ def process_fba_inventory(*, report_date=None):
                 f"({type(exc).__name__}: {exc})"
             )
             summaries = []
-            frappe.log_error(
+            _sync_error_section(
                 f"{live_global_error}\n\n{frappe.get_traceback()}",
                 "FBA Inventory Summaries Protection Error",
             )
@@ -8729,7 +8847,7 @@ def process_fba_inventory(*, report_date=None):
             # Preserve failed diagnostic initialization behavior; do not pass a
             # partially initialized flow dictionary to inventory-writing phases.
             try:
-                frappe.log_error("\n".join(future_supply_lines), "FBA Future Supply Diagnostic")
+                _sync_error_section("\n".join(future_supply_lines), "FBA Future Supply Diagnostic")
             except Exception:
                 pass
         temporary_log_inputs = (
@@ -8767,7 +8885,7 @@ def process_fba_inventory(*, report_date=None):
                 f"detected_asins={', '.join(issue['detected_asins'])}"
                 for issue in multiple_asin_items
             ]
-            frappe.log_error(
+            _sync_error_section(
                 "ERP Item(s) contain more than one ASIN in custom_asin. "
                 "Correct each Item so it contains exactly one ASIN:\n"
                 + "\n".join(multiple_asin_lines),
@@ -8804,7 +8922,7 @@ def process_fba_inventory(*, report_date=None):
                 f"inbound_target={final_inbound_by_asin.get(asin, '<none>')}"
                 for asin in missing_erp_asins
             ]
-            frappe.log_error(
+            _sync_error_section(
                 "Amazon inventory data contains ASIN(s) with no matching enabled "
                 "ERP Item. These ASINs will be skipped and ERP stock will not be "
                 "updated for them:\n" + "\n".join(missing_lines),
@@ -8949,7 +9067,7 @@ def process_fba_inventory(*, report_date=None):
                 "45",
                 "The Main FBA zero-out guard blocked reconciliation rows",
             )
-            frappe.log_error(
+            _sync_error_section(
                 f"Skipping fulfillable zero-out for {wh}: "
                 f"{len(zero_candidates)}/{total_stocked} stocked Amazon items "
                 f"unreported (> {MAX_ZERO_OUT_FRACTION:.0%}); "
@@ -9074,7 +9192,7 @@ def process_fba_inventory(*, report_date=None):
                     }),
                     reconciliation_metrics=main_reconciliation_metrics,
                 )
-                frappe.log_error(
+                _sync_error_section(
                     frappe.get_traceback(),
                     "Fulfillable Stock Reconciliation Error",
                 )
@@ -9099,7 +9217,7 @@ def process_fba_inventory(*, report_date=None):
             "An unhandled inventory-processing exception occurred",
             type(exc).__name__,
         )
-        frappe.log_error(frappe.get_traceback(), "FBA Inventory Process Error")
+        _sync_error_section(frappe.get_traceback(), "FBA Inventory Process Error")
         raise
     finally:
         # Observe persisted ERP balances after the sync/debt phases, including
@@ -10090,7 +10208,7 @@ def _promo_history_state_write(name, row, item, scope, observed_at, state):
 
 def _promo_history_log(lines):
     try:
-        frappe.log_error("\n".join(lines[:120]), _PROMO_HISTORY_LOG)
+        _sync_error_section("\n".join(lines[:120]), _PROMO_HISTORY_LOG)
     except Exception:
         # Logging is optional; it must never turn a promo failure into a sync failure.
         try:
@@ -10556,7 +10674,7 @@ def run_daily_fba_inventory_sync():
             marketplace_ids = parse_marketplaces(settings.custom_marketplace)
             request_manage_inventory_report(settings, marketplace_ids)
         except Exception as exc:
-            frappe.log_error(
+            _sync_error_section(
                 f"{MYI_REPORT_REQUEST_HOUR:02d}:00 Pacific MYI ALL report request failed "
                 f"({type(exc).__name__}: {exc}); "
                 f"the {FBA_INVENTORY_SYNC_HOUR:02d}:00 Pacific inventory sync will still attempt to run.\n\n"
@@ -10568,13 +10686,13 @@ def run_daily_fba_inventory_sync():
     if not DEBUG and now.hour != FBA_INVENTORY_SYNC_HOUR:
         return
     
-    try:  # ADDED: Wrap scheduler call
-        frappe.get_doc("Amazon SP API Settings", "q3opu7c5ac")  # Load to ensure active
-        process_fba_inventory(report_date=now.date())
-    except Exception:
-        frappe.log_error(frappe.get_traceback(), "Daily FBA Inventory Sync Error")
-        raise
-    # Settle the original successful inventory run before starting independent
-    # promo work; an Item-side rollback must not roll back stock documents.
-    frappe.db.commit()
-    _run_promo_history_after_inventory()
+    with _sync_error_scope():
+        try:
+            frappe.get_doc("Amazon SP API Settings", "q3opu7c5ac")  # Load to ensure active
+            process_fba_inventory(report_date=now.date())
+            # Settle inventory before starting independent promo work.
+            frappe.db.commit()
+        except Exception:
+            _sync_error_section(frappe.get_traceback(), "Daily FBA Inventory Sync Error")
+            raise
+        _run_promo_history_after_inventory()
