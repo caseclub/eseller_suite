@@ -1,7 +1,7 @@
 # amazon_sync_fba_inventory.py
 # =========================================
 #  Syncs Amazon FBA inventory quantities to ERPNext using the FBA Inventory API,
-#  with a 6 AM MYI ALL report request and 7 AM report comparison for inbound inventory.
+#  with a 10 PM Pacific MYI ALL request and 11 PM Pacific inventory sync.
 # =========================================
 # New FC-transfer disappearances are protected for 96 elapsed hours.
 # Keep amazon_fba_fc_transfer_hold.json and its .initialized marker beside
@@ -68,6 +68,9 @@ def parse_marketplaces(mkt_str: str) -> list[str]:
 
 MYI_ALL_REPORT_TYPE = "GET_FBA_MYI_ALL_INVENTORY_DATA"
 MYI_REPORT_LOOKBACK_HOURS = 48
+MYI_SCHEDULE_TZ = ZoneInfo("America/Los_Angeles")
+MYI_REPORT_REQUEST_HOUR = 22
+FBA_INVENTORY_SYNC_HOUR = 23
 MYI_US_MARKETPLACE_ID = "ATVPDKIKX0DER"
 FINISHED_GOODS_WAREHOUSE = "Finished Goods Post Production - CC"
 MAIN_TO_PREP_SOURCE_WAREHOUSE = "Main Warehouse - CC"
@@ -263,7 +266,7 @@ def _report_candidate_summary(reports):
 
 
 def _select_scheduled_manage_inventory_report(reports, target_date, local_tz):
-    """Select the strict local-date 6 AM DONE report for one calendar date."""
+    """Select the DONE report created in the scheduled Pacific hour for that date."""
     scheduled = []
     for report in reports:
         if report.get("reportType") != MYI_ALL_REPORT_TYPE:
@@ -272,7 +275,7 @@ def _select_scheduled_manage_inventory_report(reports, target_date, local_tz):
         if created_utc is None:
             continue
         created_local = created_utc.astimezone(local_tz)
-        if created_local.date() == target_date and created_local.hour == 6:
+        if created_local.date() == target_date and created_local.hour == MYI_REPORT_REQUEST_HOUR:
             scheduled.append((created_local, report))
 
     valid = [
@@ -294,7 +297,7 @@ def _select_scheduled_manage_inventory_report(reports, target_date, local_tz):
                         f"[{report.get('processingStatus', '<no-status>')}]"
                     )
             detail = ", ".join(same_date[:10]) or "<none>"
-            return None, f"missing strict 6 AM report; same-date candidates: {detail}"
+            return None, f"missing strict {MYI_REPORT_REQUEST_HOUR:02d}:00 Pacific report; same-date candidates: {detail}"
 
         detail = []
         for created_local, report in scheduled:
@@ -307,12 +310,12 @@ def _select_scheduled_manage_inventory_report(reports, target_date, local_tz):
                 f"{report.get('reportId', '<no-id>')}@{created_local.isoformat()}"
                 f" ({', '.join(reason) or 'unusable'})"
             )
-        return None, "6 AM candidate(s) unusable: " + "; ".join(detail)
+        return None, f"{MYI_REPORT_REQUEST_HOUR:02d}:00 Pacific candidate(s) unusable: " + "; ".join(detail)
 
-    six_am = datetime.combine(target_date, datetime.min.time(), tzinfo=local_tz).replace(hour=6)
+    scheduled_start = datetime.combine(target_date, datetime.min.time(), tzinfo=local_tz).replace(hour=MYI_REPORT_REQUEST_HOUR)
     valid.sort(
         key=lambda item: (
-            abs((item[0] - six_am).total_seconds()),
+            abs((item[0] - scheduled_start).total_seconds()),
             -item[0].timestamp(),
             str(item[1].get("reportId") or ""),
         )
@@ -546,10 +549,12 @@ def _empty_report_source(label, expected_date):
     }
 
 
-def _load_daily_manage_inventory_sources(settings):
-    """Discover, strictly select, download, and parse today's/yesterday's raw reports."""
-    local_tz = ZoneInfo("America/Los_Angeles")
-    local_today = datetime.now(local_tz).date()
+def _load_daily_manage_inventory_sources(settings, *, report_date=None):
+    """Load the scheduled Pacific date and its preceding calendar date."""
+    local_tz = MYI_SCHEDULE_TZ
+    # The scheduler pins the intended date before doing I/O: a late 23:xx
+    # invocation can cross midnight before report discovery begins.
+    local_today = report_date if report_date is not None else datetime.now(local_tz).date()
     yesterday = local_today - timedelta(days=1)
     today_source = _empty_report_source("TODAY", local_today)
     yesterday_source = _empty_report_source("YESTERDAY", yesterday)
@@ -596,7 +601,7 @@ def _load_daily_manage_inventory_sources(settings):
             if not 20 <= hours_apart <= 28:
                 frappe.log_error(
                     f"Strict calendar-date MYI reports are {hours_apart:.2f} hours apart. "
-                    "The calendar-date/6-AM selection remains authoritative.\n"
+                    f"The calendar-date/{MYI_REPORT_REQUEST_HOUR:02d}:00 Pacific selection remains authoritative.\n"
                     f"TODAY={today_source['report'].get('reportId')} "
                     f"{today_source['report'].get('createdTime')}\n"
                     f"YESTERDAY={yesterday_source['report'].get('reportId')} "
@@ -8597,7 +8602,7 @@ def _process_orphan_cleanup(settings, diagnostics):
     return lines
 
 
-def process_fba_inventory():
+def process_fba_inventory(*, report_date=None):
     settings = None
     temporary_log_inputs = None
     inbound_flow_diagnostics = None
@@ -8613,7 +8618,7 @@ def process_fba_inventory():
 
         # Discover, strictly select, download, and parse both daily reports first.
         today_source, yesterday_source, report_candidates = (
-            _load_daily_manage_inventory_sources(settings)
+            _load_daily_manage_inventory_sources(settings, report_date=report_date)
         )
 
         # Gather LIVE data after report discovery. Do not abort if the live pull
@@ -10541,12 +10546,10 @@ Set Target Warehouse to your relevant warehouses (Amazon FBA, Amazon FBA Inbound
 """
 @frappe.whitelist()
 def run_daily_fba_inventory_sync():
-    """Hourly scheduler entry: request MYI ALL at 6 AM and run the inventory sync at 7 AM."""
-    
-    pst_tz = ZoneInfo("America/Los_Angeles")
-    now = datetime.now(pst_tz)
+    """Hourly hook: request MYI at 22:00 and run inventory sync at 23:00 Pacific."""
+    now = datetime.now(MYI_SCHEDULE_TZ)
 
-    if not DEBUG and now.hour == 6:
+    if not DEBUG and now.hour == MYI_REPORT_REQUEST_HOUR:
         try:
             repo = AmazonRepository("q3opu7c5ac")
             settings = repo.amz_setting
@@ -10554,19 +10557,20 @@ def run_daily_fba_inventory_sync():
             request_manage_inventory_report(settings, marketplace_ids)
         except Exception as exc:
             frappe.log_error(
-                f"6 AM MYI ALL report request failed ({type(exc).__name__}: {exc}); "
-                "the 7 AM inventory sync will continue normally.\n\n"
+                f"{MYI_REPORT_REQUEST_HOUR:02d}:00 Pacific MYI ALL report request failed "
+                f"({type(exc).__name__}: {exc}); "
+                f"the {FBA_INVENTORY_SYNC_HOUR:02d}:00 Pacific inventory sync will still attempt to run.\n\n"
                 f"{frappe.get_traceback()}",
                 "FBA MYI Report Request Error",
             )
         return
 
-    if not DEBUG and now.hour != 7:
+    if not DEBUG and now.hour != FBA_INVENTORY_SYNC_HOUR:
         return
     
     try:  # ADDED: Wrap scheduler call
         frappe.get_doc("Amazon SP API Settings", "q3opu7c5ac")  # Load to ensure active
-        process_fba_inventory()
+        process_fba_inventory(report_date=now.date())
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Daily FBA Inventory Sync Error")
         raise
