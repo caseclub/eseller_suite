@@ -1762,7 +1762,7 @@ def _reconciliation_audit_text(value):
     return text
 
 
-def _reconciliation_manufacture_candidates(item, company, batch=None):
+def _reconciliation_manufacture_candidates(item, company, batch=None, *, candidate_wos=None):
     """Bounded candidate context; even matching batch IDs do not allocate stock."""
     label = "matching batch" if batch else "same item across warehouses (no batch link)"
     filters = {"item_code": item, "docstatus": 1, "is_finished_item": 1}
@@ -1793,6 +1793,8 @@ def _reconciliation_manufacture_candidates(item, company, batch=None):
             lines.append("Manufacturing child changed or ambiguous; candidate unverified.")
             continue
         child = children[0]
+        if candidate_wos is not None and entry.get("work_order"):
+            candidate_wos.add(str(entry.get("work_order")))
         lines.append("Candidate manufacturing SE={}; output child={}; explicit WO={}; batch={}; output stock quantity={}; destination={}. Link basis: {}. Quantity reaching this reconciliation from this WO: unknown.".format(
             *[_reconciliation_audit_text(v) for v in (row.get("parent"), child.get("name"), entry.get("work_order"), child.get("batch_no"), child.get("transfer_qty"), child.get("t_warehouse"), label)]))
     return lines
@@ -1822,6 +1824,8 @@ def _reconciliation_trace_lines(document, evidence=None):
             order_by="posting_date desc, posting_time desc, creation desc, name desc", limit_page_length=11))
         if error:
             lines.append(error + "; receipt, transfer and WO links unknown.")
+            if source:
+                lines.append("WO(s): unknown; source ledger could not be read.")
             continue
         if not rows:
             lines.append("No matching submitted ledger rows returned; provenance unknown.")
@@ -1829,6 +1833,8 @@ def _reconciliation_trace_lines(document, evidence=None):
             lines.append("Only the 10 most recent ledger rows are shown; older history omitted, not evidence of absence.")
         seen = set()
         work_orders = set()
+        confirmed_receipt_wos = set()
+        candidate_wos = set() if source else None
         upstream_searched = False
         for sle in (rows or [])[:10]:
             lines.append("SLE {name}; {posting_date} {posting_time}; {voucher_type} {voucher_no}; child {voucher_detail_no}; recorded actual_qty={actual_qty}; balance={qty_after_transaction}; batch={batch_no}".format(
@@ -1860,7 +1866,9 @@ def _reconciliation_trace_lines(document, evidence=None):
             if not wo_name:
                 lines.append("No explicit Work Order on this Stock Entry; allocated quantities unknown.")
                 if not upstream_searched:
-                    lines.extend(_reconciliation_manufacture_candidates(item, document.get("company"), row.get("batch_no") or sle.get("batch_no")))
+                    lines.extend(_reconciliation_manufacture_candidates(
+                        item, document.get("company"), row.get("batch_no") or sle.get("batch_no"),
+                        candidate_wos=candidate_wos))
                     upstream_searched = True
                 continue
             work_orders.add(str(wo_name))
@@ -1875,13 +1883,40 @@ def _reconciliation_trace_lines(document, evidence=None):
                     *[_reconciliation_audit_text(wo.get(k)) for k in ("production_item", "qty", "produced_qty", "status", "docstatus")]))
                 if entry.get("purpose") != "Manufacture" or not row.get("is_finished_item") or wo.get("production_item") != item:
                     lines.append("This is not a confirmed matching manufacturing finished-output child; WO link alone does not establish item production.")
+                elif (source and row.get("t_warehouse") == warehouse and wo.get("docstatus") == 1
+                      and (sle.get("actual_qty") or 0) > 0):
+                    confirmed_receipt_wos.add(str(wo_name))
         if not work_orders and not upstream_searched:
-            lines.extend(_reconciliation_manufacture_candidates(item, document.get("company")))
+            lines.extend(_reconciliation_manufacture_candidates(
+                item, document.get("company"), candidate_wos=candidate_wos))
+        if source:
+            if confirmed_receipt_wos:
+                lines.append("WO(s) verified on manufacturing receipts: " +
+                             _debt_wo_trace_ids(confirmed_receipt_wos) + "; repayment allocation unknown.")
+            linked_only = work_orders - confirmed_receipt_wos
+            if linked_only:
+                lines.append("WO(s) linked on sampled Stock Entries, not verified as receipts: " +
+                             _debt_wo_trace_ids(linked_only) + ".")
+            candidates_only = candidate_wos - work_orders
+            if candidates_only:
+                lines.append("WO(s) from upstream manufacturing candidates only: " +
+                             _debt_wo_trace_ids(candidates_only) + ".")
+            if not work_orders and not candidate_wos:
+                lines.append("WO(s): unknown; no explicit Work Order found in sampled evidence.")
         if len(work_orders) > 1:
             lines.append("Multiple Work Orders appear in sampled history: mixed/ambiguous provenance; no per-WO reconciliation allocation is supported.")
     if len(pairs) > 20:
         lines.append("Trace query budget reached: {} additional item/warehouse pairs were not queried; their trace is unknown. Proposed quantities are in the reconciliation item rows; explanation may be bounded.".format(len(pairs) - 20))
     return lines
+
+
+def _debt_wo_trace_ids(work_orders):
+    """Keep the per-item audit callout readable within the existing comment cap."""
+    ordered = sorted(work_orders)
+    summary = ", ".join(_reconciliation_short(name, 45) for name in ordered[:3])
+    if len(ordered) > 3:
+        summary += " (+{} more in sampled history)".format(len(ordered) - 3)
+    return summary
 
 
 def _reconciliation_short(value, limit=160):
@@ -2035,7 +2070,8 @@ def _reconciliation_compact_trace(lines):
     for section in sections:
         heading, details = section[0], section[1:]
         # Stable priority, with lookup/error/ambiguity warnings ahead of samples.
-        priority = lambda text: (0 if "Explicit Stock Entry.work_order" in text or text.startswith("Linked Stock Entry child:") else
+        priority = lambda text: (-1 if text.startswith("WO(s)") else
+                                 0 if "Explicit Stock Entry.work_order" in text or text.startswith("Linked Stock Entry child:") else
                                  1 if any(word in text for word in ("unavailable", "ambiguous", "mismatch", "budget reached")) else
                                  2 if "Candidate manufacturing SE=" in text else 3 if text.startswith("SLE ") else 4)
         selected, used = [], 0
@@ -5014,8 +5050,8 @@ def _process_historical_inbound_debt(settings, diagnostics):
                 if warehouse == FINISHED_GOODS_WAREHOUSE
             )
             repayment_purpose = (
-                "Repay historical synthetic Amazon FBA Inbound inventory "
-                f"created by {source_id}"
+                "Amazon FBA Inbound debt repayment | "
+                f"Original Inbound reconciliation: {source_id}"
             )
             stale_source_keys = []
             try:
