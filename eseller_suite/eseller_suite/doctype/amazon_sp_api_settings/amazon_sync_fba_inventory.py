@@ -73,6 +73,7 @@ MYI_REPORT_LOOKBACK_HOURS = 48
 MYI_SCHEDULE_TZ = ZoneInfo("America/Los_Angeles")
 MYI_REPORT_REQUEST_HOUR = 22
 FBA_INVENTORY_SYNC_HOUR = 23
+FBA_INVENTORY_SYNC_MINUTE = 30
 MYI_US_MARKETPLACE_ID = "ATVPDKIKX0DER"
 FINISHED_GOODS_WAREHOUSE = "Finished Goods Post Production - CC"
 MAIN_TO_PREP_SOURCE_WAREHOUSE = "Main Warehouse - CC"
@@ -10698,12 +10699,56 @@ Go to Stock > Stock Transactions > Stock Entry > New
 Set Stock Entry Type to "Material Receipt"
 Set Target Warehouse to your relevant warehouses (Amazon FBA, Amazon FBA Inbound, Amazon FBA Prep Area
 """
+def _fba_schedule_slot(now):
+    if now.hour == MYI_REPORT_REQUEST_HOUR:
+        return "myi-report"
+    if now.hour == FBA_INVENTORY_SYNC_HOUR and now.minute >= FBA_INVENTORY_SYNC_MINUTE:
+        return "inventory-sync"
+    return None
+
+
+def _enqueue_fba_schedule_slot(slot):
+    now = datetime.now(MYI_SCHEDULE_TZ)
+    if _fba_schedule_slot(now) != slot or (DEBUG and slot == "myi-report"):
+        return {"status": "outside_pacific_window_or_disabled"}
+    day = now.date().isoformat()
+    # Frappe Cron runs the lightweight dispatcher on default. Keep Amazon API
+    # and inventory work on the existing long queue, with a dated window check.
+    job = frappe.enqueue(
+        _run_scheduled_fba_slot, queue="long", job_id=f"fba-{slot}-{day}",
+        deduplicate=True, slot=slot, scheduled_date=day,
+    )
+    return {"status": "queued" if job is not None else "already_queued"}
+
+
+def schedule_myi_report_request():
+    return _enqueue_fba_schedule_slot("myi-report")
+
+
+def schedule_fba_inventory_sync():
+    return _enqueue_fba_schedule_slot("inventory-sync")
+
+
+def _run_scheduled_fba_slot(slot, scheduled_date):
+    now = datetime.now(MYI_SCHEDULE_TZ)
+    if now.date().isoformat() != scheduled_date or _fba_schedule_slot(now) != slot:
+        frappe.logger("amazon_fba_inventory").warning(
+            f"Skipped stale {slot} for Pacific date {scheduled_date}; worker reached it at {now.isoformat()}."
+        )
+        return {"status": "missed_pacific_window"}
+    if DEBUG and slot == "myi-report":
+        return {"status": "debug_report_request_disabled"}
+    return _run_fba_inventory_slot(now)
+
+
 @frappe.whitelist()
 def run_daily_fba_inventory_sync():
-    """Hourly hook: request MYI at 22:00 and run inventory sync at 23:00 Pacific."""
-    now = datetime.now(MYI_SCHEDULE_TZ)
+    """Existing manual entry point; active mode observes the Pacific windows."""
+    return _run_fba_inventory_slot(datetime.now(MYI_SCHEDULE_TZ))
 
-    if not DEBUG and now.hour == MYI_REPORT_REQUEST_HOUR:
+
+def _run_fba_inventory_slot(now):
+    if not DEBUG and _fba_schedule_slot(now) == "myi-report":
         try:
             repo = AmazonRepository("q3opu7c5ac")
             settings = repo.amz_setting
@@ -10713,13 +10758,13 @@ def run_daily_fba_inventory_sync():
             _sync_error_section(
                 f"{MYI_REPORT_REQUEST_HOUR:02d}:00 Pacific MYI ALL report request failed "
                 f"({type(exc).__name__}: {exc}); "
-                f"the {FBA_INVENTORY_SYNC_HOUR:02d}:00 Pacific inventory sync will still attempt to run.\n\n"
+                f"the {FBA_INVENTORY_SYNC_HOUR:02d}:{FBA_INVENTORY_SYNC_MINUTE:02d} Pacific inventory sync will still attempt to run.\n\n"
                 f"{frappe.get_traceback()}",
                 "FBA MYI Report Request Error",
             )
         return
 
-    if not DEBUG and now.hour != FBA_INVENTORY_SYNC_HOUR:
+    if not DEBUG and _fba_schedule_slot(now) != "inventory-sync":
         return
     
     with _sync_error_scope():
