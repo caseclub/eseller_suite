@@ -14,3 +14,5 @@ __pycache__
 
 # Generated Amazon runtime state
 /eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_fba_fc_transfer_hold.json
+
+/eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_main_to_prep_evidence_*.json
