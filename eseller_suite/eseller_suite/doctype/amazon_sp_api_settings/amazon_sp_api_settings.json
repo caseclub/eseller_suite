@@ -38,7 +38,9 @@
   "is_old_data_migrated",
   "map_state_data",
   "adjust_stock_for_returns",
-  "return_invoice_stock_adjustment_before"
+  "return_invoice_stock_adjustment_before",
+  "fba_inventory_logging_section",
+  "fba_inventory_full_error_report"
  ],
  "fields": [
   {
@@ -268,10 +270,22 @@
    "label": "MFN Postage Fee Account Head",
    "options": "Account",
    "reqd": 1
+  },
+  {
+   "fieldname": "fba_inventory_logging_section",
+   "fieldtype": "Section Break",
+   "label": "FBA Inventory Sync Logging"
+  },
+  {
+   "default": "0",
+   "description": "Include routine inventory, aging and promo diagnostics in ERP Error Log starting with the next sync. Off logs only failures. Does not affect inventory updates or scheduling.",
+   "fieldname": "fba_inventory_full_error_report",
+   "fieldtype": "Check",
+   "label": "Full FBA Inventory Sync Report"
   }
  ],
  "links": [],
- "modified": "2025-05-28 11:37:39.301083",
+ "modified": "2026-12-11 11:00:00.000000",
  "modified_by": "Administrator",
  "module": "eSeller Suite",
  "name": "Amazon SP API Settings",
