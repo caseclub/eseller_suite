@@ -278,7 +278,7 @@
   },
   {
    "default": "0",
-   "description": "Include routine inventory, aging and promo diagnostics in ERP Error Log starting with the next sync. Off logs only failures. Does not affect inventory updates or scheduling.",
+   "description": "Off: publish the full inventory, aging and promo report only if the sync has an error. On: also publish the full report for clean runs. Applies on the next run and does not change inventory updates or scheduling.",
    "fieldname": "fba_inventory_full_error_report",
    "fieldtype": "Check",
    "label": "Full FBA Inventory Sync Report"
