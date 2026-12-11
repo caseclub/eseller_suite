@@ -52,7 +52,6 @@ import pytz
 
 # When True all docs are left as drafts and not submitted
 DEBUG = False  # Toggle to False to disable all debug prints. Also set to True to run the progam on demand as opposed to during the set time
-DEBUG_LOG = True
 # Belt-and-suspenders guard: if a single sync run would zero out more than this
 # fraction of the Amazon-linked items currently holding stock in a warehouse,
 # treat the API pull as partial/unhealthy and SKIP the zero-out for that warehouse
@@ -100,16 +99,20 @@ MAX_INBOUND_DEBT_FAILURE_EXAMPLES = 10
 _SYNC_ERROR_LOG_TITLE = "Amazon FBA Inventory Sync"
 _SYNC_ERROR_LOG_MAX_BYTES = 48000
 _SYNC_ERROR_SECTIONS = ContextVar("amazon_fba_sync_error_sections", default=None)
+_SYNC_FULL_REPORT = ContextVar("amazon_fba_sync_full_report", default=False)
 
 
-def _sync_error_section(message, title):
+def _sync_error_section(message, title, *, is_error=True):
     try:
         sections = _SYNC_ERROR_SECTIONS.get()
         if sections is None:
             # Standalone callers (including the separate 10 p.m. request).
-            frappe.log_error(title=title, message=message)
+            if is_error or _SYNC_FULL_REPORT.get():
+                frappe.log_error(title=title, message=message)
         elif message:
-            sections.append((title, str(message)))
+            # Buffer every section, even before any failure has occurred. A
+            # late failure (including promo) publishes the complete report.
+            sections.append((title, str(message), is_error))
     except Exception:
         # Logging is diagnostic; it must not alter inventory or promo outcomes.
         try:
@@ -154,17 +157,20 @@ def _sync_error_scope():
         return
     sections = []
     token = _SYNC_ERROR_SECTIONS.set(sections)
+    report_token = _SYNC_FULL_REPORT.set(False)
     aborted = True
     try:
         yield
         aborted = False
     finally:
+        full_report = _SYNC_FULL_REPORT.get()
         _SYNC_ERROR_SECTIONS.reset(token)
-        if sections:
+        _SYNC_FULL_REPORT.reset(report_token)
+        if sections and (full_report or aborted or any(is_error for _, _, is_error in sections)):
             try:
                 run_id = uuid.uuid4().hex
                 status = "Aborted" if aborted else "Finished"
-                parts = _sync_error_parts(run_id, status, sections)
+                parts = _sync_error_parts(run_id, status, [(title, message) for title, message, _ in sections])
                 for index, part in enumerate(parts, 1):
                     title = _SYNC_ERROR_LOG_TITLE
                     if len(parts) > 1:
@@ -1585,16 +1591,18 @@ def _concise_inventory_exception(exc):
     return f"{type(exc).__name__}: {str(exc).strip() or '<no message>'}"
 
 
-def _record_inventory_trigger(diagnostics, code, summary, identifier=None):
-    """Record one deterministic, deduplicated consolidated-log trigger."""
+def _record_inventory_trigger(diagnostics, code, summary, identifier=None, *, report_only=False):
+    """Record a trigger and whether it represents a failure, not a routine outcome."""
     if diagnostics is None:
         return
     try:
         triggers = diagnostics.setdefault("trigger_reasons", {})
         trigger = triggers.setdefault(
             code,
-            {"summary": summary, "count": 0, "identifiers": []},
+            {"summary": summary, "count": 0, "identifiers": [], "is_error": False},
         )
+        if not report_only:
+            trigger["is_error"] = True
         if identifier is None:
             trigger["count"] += 1
             return
@@ -2504,16 +2512,19 @@ def _log_temporary_consolidated_fallbacks_and_failures(
                 )
 
         flow = inbound_flow_diagnostics or {}
+        has_error = bool(trigger_reasons or flow.get("global_errors")
+                         or flow.get("unverified_draft_scope_errors")
+                         or (flow.get("historical_debt") or {}).get("failure_examples")
+                         or (flow.get("fc_transfer_window") or {}).get("errors")
+                         or (flow.get("transition_window") or {}).get("errors")
+                         or (flow.get("transition_window") or {}).get("outcome_recovery_failure_examples"))
         for code, trigger in sorted((flow.get("trigger_reasons") or {}).items()):
+            has_error = has_error or trigger.get("is_error", True)
             identifiers = sorted(trigger.get("identifiers") or [])
             detail = f"; occurrences={trigger.get('count', 0)}"
             if identifiers:
                 detail += "; identifiers=" + ", ".join(identifiers)
             add_trigger(code, trigger.get("summary", code) + detail)
-
-        if (not trigger_reasons and not DEBUG_LOG and not flow.get("reserved_future_supply_lines")
-                and not (flow.get("historical_debt") or {}).get("older_context_review", {}).get("context_bucket_count")):
-            return
 
         mode_counts = defaultdict(int)
         for mode in mode_by_asin.values():
@@ -3158,6 +3169,7 @@ def _log_temporary_consolidated_fallbacks_and_failures(
         _sync_error_section(
             "\n".join(lines),
             "amazon sync temporary consolidated fallback and failure log",
+            is_error=has_error,
         )
     except Exception:
         # Temporary diagnostics must never change or abort the inventory sync.
@@ -6532,7 +6544,8 @@ class _FbaTransitionWindow:
         if not rows:
             return
         _record_inventory_trigger(self.diagnostics, "TW_expiration",
-                                  "Fourteen-day transition-window expiration reconciliation", direction)
+                                  "Fourteen-day transition-window expiration reconciliation",
+                                  direction, report_only=True)
         purpose = "Reconcile expired fourteen-day Amazon transition remainder: " + direction
         document_id = self.post_document({"doctype": "Stock Reconciliation", "company": self.settings.company,
             "posting_date": frappe.utils.today(), "purpose": "Stock Reconciliation",
@@ -6967,6 +6980,7 @@ def process_inbound_inventory(asin_inbound, settings, diagnostics=None, audit_co
                 "31",
                 "An eligible draft became ineligible during pre-submit revalidation",
                 draft_name,
+                report_only=True,
             )
             _upsert_inventory_document(
                 diagnostics,
@@ -7470,6 +7484,7 @@ def process_inbound_inventory(asin_inbound, settings, diagnostics=None, audit_co
                     "38",
                     "Batch or serial restrictions reduced transferable quantity below the requested quantity",
                     item_code,
+                    report_only=True,
                 )
                 _record_inbound_flow_event(
                     diagnostics,
@@ -7523,6 +7538,7 @@ def process_inbound_inventory(asin_inbound, settings, diagnostics=None, audit_co
                 "35",
                 "A direct Finished Goods-to-Inbound transfer was requested or attempted",
                 state["item_code"],
+                report_only=True,
             )
 
     add_source_transfer_rows(
@@ -8265,7 +8281,7 @@ def _orphan_report_pages(header, lines, max_bytes=48000):
             for i, payload in enumerate(pages, 1)]
 
 
-def _report_suspected_orphaned_prep(settings, cleanup_lines=None):
+def _report_suspected_orphaned_prep(settings, cleanup_lines=None, *, cleanup_failed=False):
     """Read-only diagnostic; isolate item failures, never manufacture missing ages."""
     report = {"warehouse": None, "candidates": [], "unavailable": [], "errors": [],
               "items_checked": 0, "items_considered": 0, "repost_notes": []}
@@ -8387,11 +8403,12 @@ def _report_suspected_orphaned_prep(settings, cleanup_lines=None):
             lines.extend("SCAN ERROR: " + error for error in report["errors"])
             # Include headers in the byte budget and split oversized individual
             # lines without losing characters or cutting a UTF-8 code point.
+            has_error = bool(report["unavailable"] or report["errors"] or cleanup_failed)
             if _SYNC_ERROR_SECTIONS.get() is not None:
-                _sync_error_section("\n".join(header + lines), PREP_ORPHAN_LOG_TITLE)
+                _sync_error_section("\n".join(header + lines), PREP_ORPHAN_LOG_TITLE, is_error=has_error)
             else:
                 for message in _orphan_report_pages(header, lines):
-                    _sync_error_section(message, PREP_ORPHAN_LOG_TITLE)
+                    _sync_error_section(message, PREP_ORPHAN_LOG_TITLE, is_error=has_error)
     except Exception as exc:
         report["errors"].append("Could not publish Prep aging log: " + str(exc))
     return report
@@ -8507,6 +8524,10 @@ def _orphan_cleanup_snapshot(item, warehouse, company, observed_at):
     return result
 
 
+class _OrphanOutsideCleanupScope(ValueError):
+    """Known exclusion, not a failed stock read or cleanup write."""
+
+
 def _orphan_cleanup_item(item, warehouse, require_asin, company):
     rows = frappe.db.sql("""SELECT name, is_stock_item, has_serial_no, has_batch_no,
         custom_asin, disabled, end_of_life, docstatus
@@ -8516,11 +8537,11 @@ def _orphan_cleanup_item(item, warehouse, require_asin, company):
     row = rows[0]
     if row.disabled or row.docstatus == 2 or (row.end_of_life
             and str(row.end_of_life)[:10] < str(frappe.utils.now_datetime().date())):
-        raise ValueError("Disabled, cancelled or end-of-life Item requires manual review")
+        raise _OrphanOutsideCleanupScope("Disabled, cancelled or end-of-life Item requires manual review")
     if row.has_serial_no or row.has_batch_no:
-        raise ValueError("Serial/batch stock requires manual review")
+        raise _OrphanOutsideCleanupScope("Serial/batch stock requires manual review")
     if require_asin and not re.fullmatch(r"[A-Z0-9]{10}", str(row.custom_asin or "").strip()):
-        raise ValueError("Finished Goods requires one valid ASIN")
+        raise _OrphanOutsideCleanupScope("Finished Goods requires one valid ASIN")
     if frappe.db.get_value("Warehouse", warehouse, "company") != company:
         raise ValueError("Cleanup warehouse company changed")
     return row
@@ -8536,6 +8557,7 @@ def _process_orphan_cleanup(settings, diagnostics):
     lines = ["Mode: " + ("PREVIEW ONLY; no inventory changes" if preview else "ACTIVE"),
         "Strictly older than 21 elapsed days; each remaining receipt has its own FIFO age.",
         "Normal transfers and debt correction run first. Younger receipt dates are preserved."]
+    cleanup_failed = False
     lock = None
     acquired = False
     transaction_open = False
@@ -8576,6 +8598,7 @@ def _process_orphan_cleanup(settings, diagnostics):
         candidates = []
         for warehouse, require_asin in warehouses:
             if frappe.db.get_value("Warehouse", warehouse, "company") != company:
+                cleanup_failed = True
                 lines.append("SKIPPED WAREHOUSE {0}: company mismatch/missing".format(warehouse))
                 continue
             bins = frappe.get_all("Bin", filters={"warehouse": warehouse, "actual_qty": [">", 0]},
@@ -8630,8 +8653,11 @@ def _process_orphan_cleanup(settings, diagnostics):
                     frappe.db.rollback(save_point=point)
                 except Exception as rollback_exc:
                     raise RuntimeError("Cleanup row rollback failed; batch withheld") from rollback_exc
-                lines.append("SKIPPED {0}@{1}: {2}".format(item, warehouse,
-                    _concise_inventory_exception(exc)))
+                if isinstance(exc, _OrphanOutsideCleanupScope):
+                    lines.append(f"SKIPPED {item}@{warehouse}: ValueError: {exc}")
+                else:
+                    cleanup_failed = True
+                    lines.append(f"SKIPPED {item}@{warehouse}: {_concise_inventory_exception(exc)}")
 
         if not lock.owned():
             raise RuntimeError("Cleanup lock ownership lost")
@@ -8729,6 +8755,7 @@ def _process_orphan_cleanup(settings, diagnostics):
             affected_item_count=len({e["item_code"] for e in evidence_rows}),
             reconciliation_metrics=_reconciliation_quantity_metrics(rows, before_map))
     except Exception as exc:
+        cleanup_failed = True
         if transaction_open:
             try:
                 frappe.db.rollback()
@@ -8746,9 +8773,11 @@ def _process_orphan_cleanup(settings, diagnostics):
             try:
                 lock.release()
             except Exception as exc:
+                cleanup_failed = True
                 lines.append("LOCK RELEASE ERROR: " + _concise_inventory_exception(exc))
         if diagnostics is not None:
             diagnostics["orphan_cleanup_lines"] = lines
+            diagnostics["orphan_cleanup_failed"] = cleanup_failed
     return lines
 
 
@@ -8766,6 +8795,9 @@ def _process_fba_inventory(*, report_date=None):
     try:  # ADDED: High-level wrap for entire function
         repo = AmazonRepository("q3opu7c5ac")
         settings = repo.amz_setting
+        # Read on every run. The checkbox changes only which complete reports
+        # are published, not DEBUG or permission to write inventory.
+        _SYNC_FULL_REPORT.set(getattr(settings, "fba_inventory_full_error_report", 0) in (1, "1"))
         if DEBUG: print("[DEBUG] Starting FBA inventory sync...")
 
         marketplace_ids = parse_marketplaces(settings.custom_marketplace)
@@ -8873,18 +8905,23 @@ def _process_fba_inventory(*, report_date=None):
             # Temporary diagnostic initialization must not affect inventory.
             inbound_flow_diagnostics = None
         # Diagnostic-only: never add future supply to targets or transition lots.
+        future_supply_error = False
         try:
             future_supply_lines = _reserved_future_supply_diagnostic_lines(summaries, live_global_error)
         except Exception as exc:
+            future_supply_error = True
             future_supply_lines = ["LIVE RESERVED FUTURE SUPPLY (read-only)",
                 "Diagnostic unavailable: " + _concise_inventory_exception(exc)]
         if inbound_flow_diagnostics is not None:
             inbound_flow_diagnostics["reserved_future_supply_lines"] = future_supply_lines
+            if future_supply_error:
+                _record_inbound_flow_global_error(inbound_flow_diagnostics, future_supply_lines[-1])
         else:
             # Preserve failed diagnostic initialization behavior; do not pass a
             # partially initialized flow dictionary to inventory-writing phases.
             try:
-                _sync_error_section("\n".join(future_supply_lines), "FBA Future Supply Diagnostic")
+                _sync_error_section("\n".join(future_supply_lines), "FBA Future Supply Diagnostic",
+                                    is_error=future_supply_error)
             except Exception:
                 pass
         temporary_log_inputs = (
@@ -9263,7 +9300,8 @@ def _process_fba_inventory(*, report_date=None):
             try:
                 prep_aging_report = _report_suspected_orphaned_prep(settings,
                     cleanup_lines=(inbound_flow_diagnostics or {}).get("orphan_cleanup_lines")
-                    or ["NOT RUN: cleanup was not reached in this sync run."])
+                    or ["NOT RUN: cleanup was not reached in this sync run."],
+                    cleanup_failed=(inbound_flow_diagnostics or {}).get("orphan_cleanup_failed", False))
                 if prep_aging_report.get("errors"):
                     _record_inbound_flow_global_error(inbound_flow_diagnostics,
                         "Prep aging diagnostic incomplete: " + "; ".join(prep_aging_report["errors"]))
@@ -10243,9 +10281,9 @@ def _promo_history_state_write(name, row, item, scope, observed_at, state):
         raise ValueError("ERP promo audit marker was not saved")
 
 
-def _promo_history_log(lines):
+def _promo_history_log(lines, *, is_error=False):
     try:
-        _sync_error_section("\n".join(lines[:120]), _PROMO_HISTORY_LOG)
+        _sync_error_section("\n".join(lines[:120]), _PROMO_HISTORY_LOG, is_error=is_error)
     except Exception:
         # Logging is optional; it must never turn a promo failure into a sync failure.
         try:
@@ -10264,7 +10302,8 @@ def _run_promo_history_after_inventory():
         except Exception:
             pass
         _promo_history_log([f"Promo phase unavailable ({type(exc).__name__}): {str(exc)[:400]}",
-                           "Inventory processing was not rolled back; prior promo rows were retained."])
+                           "Inventory processing was not rolled back; prior promo rows were retained."],
+                           is_error=True)
 
 
 def _promo_history_canonical_price(value):
@@ -10372,7 +10411,8 @@ def _promo_history_event_rows(results, state):
     return merged, aliases, latest
 
 
-def _promo_history_apply(item, seller_field, expected, schema, scope, results, observed_at):
+def _promo_history_apply(item, seller_field, expected, schema, scope, results, observed_at, *,
+                         blocked_items=None):
     fieldname, childtype, fields = schema
     # Serialize writers against the Item and validate that its listing identity did not
     # change while the external read was in flight. Also locks against regular Item saves.
@@ -10399,6 +10439,8 @@ def _promo_history_apply(item, seller_field, expected, schema, scope, results, o
     ops = plan["operations"]
     warnings = list(plan["warnings"])
     if plan["blocked"]:
+        if blocked_items is not None:
+            blocked_items.add(item)
         return 0, warnings
     if DEBUG:
         return len(ops), warnings
@@ -10639,6 +10681,13 @@ def _run_item_promo_history_locked():
              f"Exact New listings in scope: {len(identities)}; identity collisions skipped: {rejected}",
              "Incomplete lookups never remove saved promo history. No historical backfill."]
     changes = failures = 0
+    blocked_items = set()
+    unit_failures = 0
+    unit_phase_failed = False
+    # Absence of sale evidence for an Item is informational. A failed
+    # request/phase or a blocked/unverified ERP update is a report trigger.
+    source_failed = any(stats.get("phase_error") or stats.get("issues") or stats.get("errors")
+                        for stats in (listing_stats, promo_stats))
     for stats in (listing_stats, promo_stats):
         if stats.get("phase_error"):
             lines.append(stats["phase_error"])
@@ -10653,7 +10702,8 @@ def _run_item_promo_history_locked():
         identity = sku_by_item[item]
         scope = item_scopes[item]
         try:
-            count, warnings = _promo_history_apply(item, seller_field, identity, schema, scope, results, observed)
+            count, warnings = _promo_history_apply(
+                item, seller_field, identity, schema, scope, results, observed, blocked_items=blocked_items)
             # Exact adoption can save only marker state, with no visible row change.
             if DEBUG:
                 frappe.db.rollback()
@@ -10679,13 +10729,15 @@ def _run_item_promo_history_locked():
                         f"{unit_changes}; item count failures: {unit_failures}")
         lines.extend(unit_warnings)
     except Exception as exc:
+        unit_phase_failed = True
         try:
             frappe.db.rollback()
         except Exception:
             pass
         lines.insert(5, f"Promo unit refresh unavailable ({type(exc).__name__}: {str(exc)[:220]}); "
                         "inventory and prior promo lifecycle updates were not rolled back.")
-    _promo_history_log(lines)
+    _promo_history_log(lines, is_error=bool(
+        source_failed or blocked_items or failures or unit_failures or unit_phase_failed))
 
 # ──────────────────────────────────────────
 # Scheduler wrapper
