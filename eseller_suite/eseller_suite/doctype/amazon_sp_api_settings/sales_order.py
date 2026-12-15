@@ -7,7 +7,7 @@ from frappe.contacts.doctype.address.address import get_company_address
 from frappe.model.mapper import get_mapped_doc
 from frappe.model.utils import get_fetch_values
 from frappe.utils import cint, flt
-from erpnext.stock.stock_ledger import get_stock_balance
+from erpnext.stock.utils import get_stock_balance
 
 class SalesOrderOverride(SalesOrder):
     def custom_validate(self):
