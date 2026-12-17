@@ -7,6 +7,7 @@ If you're looking for enhanced Amazon-SP-API-based tools for ERPNext (e.g., auto
 ## Key Changes from the Original Repo
 This fork introduces **drastic modifications** to the core logic in several files, based on real-world usage and debugging. Highlights include:
 - **amazon_process_settlement_report.py**: 
+  - [Settlement fee classification](#settlement-fee-classification) supports legacy and current V2 fee labels, signed reversals and grouped diagnostics.
   - Enhanced idempotency for refunds and cancellations (e.g., handles concurrent cancellations, legacy adjustments, and stricter duplicate checks).
   - Improved handling of multi-currency settlements, exchange rates, and late document allocations.
   - Added queuing for journal entry finalization with rounding adjustments.
@@ -88,6 +89,26 @@ These changes make the app more reliable for production use, especially for sell
 ### Customization
 - Adjust `after_date` in settings to filter reports.
 - Modify warehouse/account mappings in `get_currency_accounts_map()`.
+
+### Settlement fee classification
+
+On the first pass, `amazon_process_settlement_report.py` uses `amazon_settlement_fees.py` to assign each row once. Orders, refunds and their retrocharges with an order ID stay in the receivable calculation. This includes shipping chargebacks and refund commissions. Refund retrocharges also participate in late allocation and AFN debit identification.
+
+| Report detail | Posting |
+| --- | --- |
+| Storage, inbound placement, removal return and disposal | Existing Amazon SP API Settings links for each fee |
+| Non-apparel and non-shoe customer returns processing by ASIN and period | 5315-29 Amazon Return Rate Adjustment |
+| Subscription Fee | 5315-30 Amazon Subscription Fee |
+| COMPENSATED_CLAWBACK | Configured compensated clawback account, with 5315-17 Amazon Compensated-Clawback as fallback |
+| Other inventory reimbursements and their reversals | Configured reimbursement account |
+
+The processor recognizes specific FBAFees amount types with Base or Base fee descriptions, including removal IDs that resemble customer orders. Legacy fee descriptions retain the customer order ID guard. Fee credits reverse the same expense. Inbound transportation, storage renewal and liquidation retain their existing settings links.
+
+Numbered lookups require the matching account name and an enabled, non-group USD expense account in the settlement company. They never create accounts. Check the existing account links and these ledgers before rollout. No new custom fields are required.
+
+Review **Amazon Settlement Fee Review** in Error Log for missing mappings, unknown activity or a nonzero miscellaneous balance. It summarizes up to 20 groups per report, including rows without order IDs and offsetting unknowns. Only the remaining balance posts to the configured miscellaneous account. The processor does not rebuild existing settlement journals.
+
+For regression review, reconcile a new report against the payout in an isolated bench. Check that both fee formats use the same ledger, reversals reduce expenses, and a fully mapped USD report has no miscellaneous line. Repeat the report to verify that late allocation creates no second settlement journal.
 
 ## Configuration Tips
 - **Timezones**: Set your system's timezone in ERPNext (System Settings > Time Zone) to match your business (e.g., 'America/New_York').

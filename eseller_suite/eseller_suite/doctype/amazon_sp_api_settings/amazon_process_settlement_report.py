@@ -14,6 +14,10 @@ from frappe.utils import flt, add_days, cint, getdate
 from erpnext.accounts.party import get_party_account
 from erpnext.accounts.utils import reconcile_against_document
 from .amazon_repository import _sp_get, AmazonRepository
+from .amazon_settlement_fees import (
+    ORDER_TYPES, REFUND_TYPES, SALES_TYPES, classify_fees,
+    is_canonical_amazon_order_id as _is_canonical_amazon_order_id,
+)
 from .amazon_afn_fee_accounting import (
     FEE_ACCOUNTING_SEPARATE,
     LINE_KIND_SETTLEMENT_REFUND,
@@ -105,16 +109,6 @@ def _sleep_with_db_check(seconds: float) -> None:
 # ──────────────────────────────────────────
 # 1. — Helpers
 # ──────────────────────────────────────────
-# Amazon's displayable customer order id is 19 characters: 3 digits-7 digits-7 digits.
-# Settlement reports can also populate the order-id column with opaque FBA/fee transaction
-# identifiers. Those values are not customer orders and must not trigger order-linked warnings.
-_AMAZON_ORDER_ID_RE = re.compile(r"^\d{3}-\d{7}-\d{7}$")
-
-
-def _is_canonical_amazon_order_id(value) -> bool:
-    return bool(_AMAZON_ORDER_ID_RE.fullmatch(str(value or "").strip()))
-
-
 def get_currency_accounts_map(settings):
     return {
         "USD": {
@@ -638,7 +632,7 @@ def _sales_settlement_total(order_rows: list[dict]) -> float:
     return sum(
         flt(row.get("amount"))
         for row in order_rows
-        if (row.get("transaction-type") or "").strip().lower() in {"order", "order_retrocharge"}
+        if (row.get("transaction-type") or "").strip().lower() in SALES_TYPES
     )
 
 
@@ -1094,7 +1088,7 @@ def create_credit_note_for_refund(settings, si_name: str, refund_amount: float, 
     """
     try:
         # Filter to refund rows before loading the full source Sales Invoice document.
-        refund_rows = [r for r in order_rows if r.get('transaction-type', '').lower() == 'refund']
+        refund_rows = [r for r in order_rows if (r.get("transaction-type") or "").strip().lower() in REFUND_TYPES]
         if not refund_rows:
             print(f"[SETT] No refund rows for {order_id}; skipping CN creation")
             return None
@@ -1304,6 +1298,63 @@ def create_credit_note_for_refund(settings, si_name: str, refund_amount: float, 
 # ────────────────────────────────────────────────────────────────────
 #  Journal-Entry builder  —  single net-deposit + optional fee lines
 # ────────────────────────────────────────────────────────────────────
+def _settlement_fee_accounts(settings):
+    """Use existing SP-API links and resolve the additional ledgers once per report."""
+    accounts = {
+        "STORAGE FEE": settings.custom_amazon_storage_fee_account,
+        "STORAGERENEWALBILLING": settings.custom_amazon_storage_renewal_billing_account,
+        "FBA INBOUND PLACEMENT SERVICE FEE": settings.custom_amazon_inbound_placement_service_fee_account,
+        "INBOUND TRANSPORTATION FEE": settings.custom_amazon_inbound_transportation_fee_account,
+        "REMOVALCOMPLETE": settings.custom_amazon_removal_service_fee_account,
+        "COMPENSATED_CLAWBACK": settings.custom_amazon_compensated_clawback_account,
+        "DISPOSALCOMPLETE": settings.custom_amazon_disposal_service_fee_account,
+        "LIQUIDATIONSBROKERAGEFEE": settings.custom_amazon_liquidation_brokerage_fee_account,
+    }
+    # Do not use get_account(): it can create an account or match another company.
+    by_number = {
+        "5315-29": ("RETURN RATE ADJUSTMENT", "Amazon Return Rate Adjustment"),
+        "5315-30": ("SUBSCRIPTION FEE", "Amazon Subscription Fee"),
+    }
+    if not accounts["COMPENSATED_CLAWBACK"]:
+        by_number["5315-17"] = ("COMPENSATED_CLAWBACK", "Amazon Compensated-Clawback")
+    for key, _ in by_number.values():
+        accounts[key] = None
+    for account in frappe.get_all(
+        "Account",
+        filters={
+            "company": settings.company, "account_number": ["in", list(by_number)],
+            "root_type": "Expense", "account_currency": "USD", "is_group": 0, "disabled": 0,
+        },
+        fields=["name", "account_number", "account_name"],
+    ):
+        key, expected_name = by_number[account.account_number]
+        if account.account_name == expected_name:
+            accounts[key] = account.name
+    return accounts
+
+
+def _warn_unknown_settlement_rows(rpt_id, currency, unknown, residual_usd):
+    """One bounded warning, including when unclassified charges and credits offset."""
+    if not unknown and abs(residual_usd) < 0.01:
+        return
+    lines = [
+        f"Report {rpt_id}: {sum(d['count'] for d in unknown.values())} unclassified rows "
+        f"in {len(unknown)} groups. Full miscellaneous balance (USD): {residual_usd:.2f}.",
+    ]
+    if unknown:
+        lines.append(f"Transaction | Amount type | Description | Reason | Rows | Net {currency} | Sample order")
+    else:
+        lines.append("Check the transfer total, row amounts and exchange-rate rounding.")
+    for (transaction, kind, desc, reason), detail in list(unknown.items())[:20]:
+        lines.append(
+            f"{transaction} | {kind[:160]} | {desc[:100]} | {reason} | {detail['count']} | "
+            f"{detail['net']:.2f} | {detail['order'] or '-'}"
+        )
+    if len(unknown) > 20:
+        lines.append(f"{len(unknown) - 20} additional groups omitted.")
+    _log_error_resilient("Amazon Settlement Fee Review", "\n".join(lines))
+
+
 def build_je(
     repo: "AmazonRepository",
     report: dict,
@@ -1390,12 +1441,10 @@ def build_je(
     # Settlement owns application of Amazon's NET order receivable. Per-order fees/tax/promotions
     # that define that receivable belong upstream on the SO/SI and must not be grossed up here.
     # ──────────────────────────────────────────────
-    SALES_TYPES = {"order", "order_retrocharge"}
-    REFUND_TYPES = {"refund"}
     order_groups = defaultdict(list)
     for r in rows:
         t_type_lower = (r.get("transaction-type") or "").strip().lower()
-        if t_type_lower in SALES_TYPES.union(REFUND_TYPES):
+        if t_type_lower in ORDER_TYPES:
             order_id = (r.get("order-id") or "").strip()
             if order_id:
                 order_groups[order_id].append(r)
@@ -1423,89 +1472,9 @@ def build_je(
     print(f"Refund total (positive): {total_refund_native}")
     print(f"Net (for fees): {order_net_native}")
    
-    # ────────────────────────────────────────────────
-    # Define reimbursement types whitelist
-    # ─────────────────────────────────────────
-    REIMBURSEMENT_WHITE_LIST = {
-        # Amazon claw-back reversals & refunds
-        "REVERSAL_REIMBURSEMENT", # generic reversal of a prior reimbursement
-        "FREE_REPLACEMENT_REFUND_ITEMS", # they refunded you for free replacement items
-        "WAREHOUSE_DAMAGE", # FBA reimbursement for damaged inventory
-        "WAREHOUSE_LOST", # FBA reimbursement for lost inventory
-        "COMPENSATED_CLAWBACK", # reversal of a clawback/liability
-        "MISSING_FROM_INBOUND_CLAWBACK", # reversal of an inbound-shortage charge
-        # Commission & shipping credits back on returns
-        "REFUNDCOMMISSION", # Amazon gives back part of its commission
-        "SHIPPINGCHARGEBACK", # Amazon refunds you shipping costs
-        "MISSING_FROM_INBOUND",
-    }
-   
-    # ──────────────────────────────────────────────
-    # Classify reimbursements once and retain the row ownership for the later
-    # residual-risk audit. Preserve the report sign so reversals remain valid.
-    # ──────────────────────────────────────────────
-    def _is_reimbursement_row(row: dict) -> bool:
-        desc = (row.get("amount-description") or "").strip().upper()
-        amount_type = (row.get("amount-type") or "").strip().upper()
-        return (
-            desc in REIMBURSEMENT_WHITE_LIST
-            or "REIMBURSEMENT" in desc
-            or "REIMBURSEMENT" in amount_type
-        )
-
-    reimbursement_row_ids = set()
-    reimb_native = 0.0
-    for r in rows:
-        if _is_reimbursement_row(r):
-            reimbursement_row_ids.add(id(r))
-            reimb_native += float(r["amount"])
-
-    # ───────────────────────────────────────────────
-    # Define fee account mapping for special fees
-    # ───────────────────────────────────────────────
-    FEE_ACCOUNT_MAP = {
-        "STORAGE FEE": repo.amz_setting.custom_amazon_storage_fee_account,
-        "STORAGERENEWALBILLING": repo.amz_setting.custom_amazon_storage_renewal_billing_account,
-        "FBA INBOUND PLACEMENT SERVICE FEE": repo.amz_setting.custom_amazon_inbound_placement_service_fee_account,
-        "INBOUND TRANSPORTATION FEE": repo.amz_setting.custom_amazon_inbound_transportation_fee_account,
-        "REMOVALCOMPLETE": repo.amz_setting.custom_amazon_removal_service_fee_account,
-        "COMPENSATED_CLAWBACK": repo.amz_setting.custom_amazon_compensated_clawback_account,
-        "DISPOSALCOMPLETE": repo.amz_setting.custom_amazon_disposal_service_fee_account,
-        "LIQUIDATIONSBROKERAGEFEE": repo.amz_setting.custom_amazon_liquidation_brokerage_fee_account
-    }
-
-    # ──────────────────────────────────────────────
-    # Calculate mapped special fees.
-    #
-    # Amazon sometimes puts an opaque FBA/fee transaction token in the order-id
-    # column. A non-empty value alone does not make the row order-linked. Only a
-    # canonical Amazon customer order id is protected from settlement-side fee
-    # classification and left for the residual-risk audit below.
-    #
-    # Reimbursement ownership takes precedence over the fee map so an overlapping
-    # description (for example COMPENSATED_CLAWBACK) cannot be counted twice.
-    # ──────────────────────────────────────────────
-    special_fee_native = defaultdict(float)
-    special_fee_row_ids = set()
-    for r in rows:
-        amt = float(r["amount"])
-        if amt >= 0:  # fees are negative
-            continue
-        if id(r) in reimbursement_row_ids:
-            continue
-        t_type = (r.get("transaction-type") or "").strip().lower()
-        if t_type in SALES_TYPES.union(REFUND_TYPES):
-            continue
-        if _is_canonical_amazon_order_id(r.get("order-id")):
-            # Genuine customer-order-linked non-order rows are intentionally not
-            # guessed into a fee account. The audit below will surface them.
-            continue
-        desc = (r.get("amount-description") or "").strip().upper()
-        if desc in FEE_ACCOUNT_MAP:
-            special_fee_native[desc] += abs(amt)  # store as positive
-            special_fee_row_ids.add(id(r))
-
     if first_pass:
+        fee_accounts = _settlement_fee_accounts(repo.amz_setting)
+        reimb_native, special_fee_native, unknown = classify_fees(rows, transfer_row, fee_accounts)
         rate = fx_rate(settlement_ccy, post_dt)
         # convert each bucket to USD
         special_fee_usd = {d: round(v * rate, 2) for d, v in special_fee_native.items()}
@@ -1744,7 +1713,7 @@ def build_je(
             _append_ar_line(ar_lines, base_line, remaining, credit=False)
 
         # ──────────────────────────────────────────────
-        # 3) Add reimbursement line if significant (unchanged)
+        # 3) Net inventory reimbursements, excluding separately posted clawbacks
         # ──────────────────────────────────────────────
         if abs(reimb_usd) >= 0.01:
             line = {
@@ -1757,53 +1726,21 @@ def build_je(
                 line.update({"debit_in_account_currency": -reimb_usd})
             non_ar_lines.append(line)
         # ──────────────────────────────────────────────
-        # 4) Add lines for each special fees (unchanged)
-        # ──────────────────────────────────────────────
+        # 4) A fee reversal credits the same account and increases the net payout.
         for desc, amt_usd in special_fee_usd.items():
-            if amt_usd < 0.009:
+            if abs(amt_usd) < 0.01:
                 continue
+            side = "debit_in_account_currency" if amt_usd > 0 else "credit_in_account_currency"
             non_ar_lines.append({
-                "account": FEE_ACCOUNT_MAP[desc],
-                "debit_in_account_currency": amt_usd,
+                "account": fee_accounts[desc],
+                side: abs(amt_usd),
                 "exchange_rate": 1,
                 "user_remark": desc.title(),
             })
-        # ──────────────────────────────────────────────
-        # 5) Add miscellaneous fees line if significant
-        # ──────────────────────────────────────────────
+
+        # 5) Only the balancing residual goes to miscellaneous fulfillment fees.
+        _warn_unknown_settlement_rows(rpt_id, settlement_ccy, unknown, fees_usd)
         if abs(fees_usd) >= 0.01:
-            # The residual is a balancing bucket. Alert only when a row is BOTH:
-            #   1) linked to a genuine Amazon customer order id, and
-            #   2) still unowned by an explicit settlement classifier.
-            #
-            # This deliberately ignores opaque FBA/fee transaction identifiers in
-            # the order-id column and rows already classified as reimbursements or
-            # mapped special fees. Those cases are not unclassified order activity.
-            unclassified_order_rows = [
-                r for r in rows
-                if _is_canonical_amazon_order_id(r.get("order-id"))
-                and (r.get("transaction-type") or "").strip().lower()
-                not in SALES_TYPES.union(REFUND_TYPES)
-                and id(r) not in reimbursement_row_ids
-                and id(r) not in special_fee_row_ids
-                and abs(float(r["amount"])) >= 0.01
-            ]
-            if unclassified_order_rows:
-                sample = ", ".join(
-                    f"{(r.get('order-id') or '').strip()}/"
-                    f"{(r.get('transaction-type') or '').strip()}/"
-                    f"{(r.get('amount-description') or '').strip()}={float(r['amount']):.2f}"
-                    for r in unclassified_order_rows[:10]
-                )
-                _log_error_resilient(
-                    "Amazon Settlement Unclassified Order-Linked Rows",
-                    f"Settlement {rpt_id}: residual {fees_usd:.2f} will be booked to the generic "
-                    f"miscellaneous fulfillment fees account while "
-                    f"{len(unclassified_order_rows)} genuine Amazon order-linked row(s) remain "
-                    f"unclassified after order/refund, reimbursement, and mapped-fee handling. "
-                    f"Review these for possible upstream ownership (SO/SI or separate MFN postage JE). "
-                    f"Sample: {sample}",
-                )
             line = {
                 "account": repo.amz_setting.custom_amazon_miscellaneous_fulfillment_fees_account,
                 "exchange_rate": 1,
@@ -3351,8 +3288,6 @@ def allocate_late_documents_for_settlement(
     referenced_invoice_pairs = _prefetch_report_sales_invoice_references(rpt_id)
     credit_lines, debit_lines = _prefetch_unallocated_settlement_lines(je_name)
 
-    SALES_TYPES = {"order", "order_retrocharge"}
-    REFUND_TYPES = {"refund"}
     sales_totals = {}
     refund_totals = {}
     for order_id, order_rows in order_groups.items():

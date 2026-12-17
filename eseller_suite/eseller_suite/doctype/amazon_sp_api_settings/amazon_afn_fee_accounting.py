@@ -19,7 +19,7 @@ This module implements the narrow alternative path:
     ERPNext's own `reconcile_against_document()` against the SI first, then against the
     matching negative-sale settlement debit of the same order.
 
-Module boundaries (circular-import safe): only frappe/erpnext are imported at module load.
+Module boundaries (circular-import safe): the settlement fee module has no app imports.
 `amazon_repository` / `amazon_sp_api_settings` / `amazon_process_settlement_report` are
 imported lazily inside the few functions that need them.
 """
@@ -39,6 +39,8 @@ from frappe.utils import add_days, cint, flt, getdate, now_datetime, nowdate
 
 from erpnext.accounts.party import get_party_account
 from erpnext.accounts.utils import get_currency_precision, reconcile_against_document
+
+from .amazon_settlement_fees import REFUND_TYPES, SALES_TYPES
 
 # ──────────────────────────────────────────
 # Constants
@@ -1163,9 +1165,9 @@ def classify_settlement_debit_row(row: frappe._dict, report_rows: list[dict] | N
     if report_rows and report_id and row_report and row_report == str(report_id).strip():
         sale_total = sum(
             flt(r.get("amount")) for r in report_rows
-            if (r.get("transaction-type") or "").strip().lower() in ("order", "order_retrocharge")
+            if (r.get("transaction-type") or "").strip().lower() in SALES_TYPES
         )
-        has_refund = any((r.get("transaction-type") or "").strip().lower() == "refund" for r in report_rows)
+        has_refund = any((r.get("transaction-type") or "").strip().lower() in REFUND_TYPES for r in report_rows)
         if sale_total < -0.004 and not has_refund:
             return "sale"
         if has_refund and sale_total >= -0.004:
