@@ -55,6 +55,12 @@ When [the eSeller Sales Order override](eseller_suite/eseller_suite/custom_scrip
 
 On staging, map a submitted order with two billable lines and select one. Verify the invoice contains only that row, carries the Amazon fields and excludes fully billed rows. Repeat without filters and with insufficient permissions. Confirm an AFN submission still creates its draft. No migration or new fields are required.
 
+### Stock Entry history on ERPNext v15
+
+The FBA reconciliation trace reads the optional `Stock Entry.custom_wa_work_order` installed by [Workflow Automation](https://github.com/caseclub/workflow_automation/blob/latest_release/docs/features/manufacturing/README.md) for Material Transfer and Material Receipt. Older rows still use `work_order`. Conflicting links remain unresolved. Only a qualifying native Manufacture row can confirm finished output. The link does not change stock calculations, allocation, posting or scheduling.
+
+This reader can ship before the Workflow Automation migration. Check the compact trace with legacy, migrated, conflicting and missing links on the same exact ledger child. Confirm that ordinary transfers never become verified manufacturing receipts.
+
 ### ERPNext v15 stock balance compatibility
 
 Both [the Sales Order override](eseller_suite/eseller_suite/custom_script/sales_order/sales_order.py) and [the Amazon invoice helper](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/sales_order.py) import `get_stock_balance` from `erpnext.stock.utils`. Newer v15 releases no longer expose it through `stock_ledger`. Keep the item code, warehouse and invoice posting date together when checking stock. The submitting user needs the applicable Item and Warehouse permissions.
