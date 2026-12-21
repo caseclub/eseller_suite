@@ -1810,7 +1810,7 @@ def _reconciliation_manufacture_candidates(item, company, batch=None, *, candida
 
 
 def _reconciliation_trace_lines(document, evidence=None):
-    """Document relationships, never physical provenance inferred from proximity."""
+    """Trace explicit native and Workflow Automation links without inferring stock allocation."""
     lines = [
         "Trace evidence collected before submission; this is not verification of the new reconciliation.",
         "Each Case Club Work Order produces one batch, but later receipts/transfers can mix batches and Work Orders.",
@@ -1871,7 +1871,13 @@ def _reconciliation_trace_lines(document, evidence=None):
             row = children[0]
             lines.append("Linked Stock Entry child: purpose={}; source={}; destination={}; stock quantity={}; batch={}; finished-output flag={}.".format(
                 *[_reconciliation_audit_text(v) for v in (entry.get("purpose"), row.get("s_warehouse"), row.get("t_warehouse"), row.get("transfer_qty"), row.get("batch_no"), row.get("is_finished_item"))]))
-            wo_name = entry.get("work_order")
+            link_field = "work_order"
+            if entry.get("purpose") in ("Material Transfer", "Material Receipt") and entry.get("custom_wa_work_order"):
+                if entry.get("work_order") and entry.get("work_order") != entry.get("custom_wa_work_order"):
+                    lines.append("Conflicting Stock Entry Work Order links, provenance ambiguous.")
+                    continue
+                link_field = "custom_wa_work_order"
+            wo_name = entry.get(link_field)
             if not wo_name:
                 lines.append("No explicit Work Order on this Stock Entry; allocated quantities unknown.")
                 if not upstream_searched:
@@ -1881,7 +1887,7 @@ def _reconciliation_trace_lines(document, evidence=None):
                     upstream_searched = True
                 continue
             work_orders.add(str(wo_name))
-            lines.append("Explicit Stock Entry.work_order link: SE=" + _reconciliation_audit_text(sle.get("voucher_no")) + "; child=" + _reconciliation_audit_text(row.get("name")) + "; WO=" + _reconciliation_audit_text(wo_name) + ".")
+            lines.append("Explicit Stock Entry." + link_field + " link: SE=" + _reconciliation_audit_text(sle.get("voucher_no")) + "; child=" + _reconciliation_audit_text(row.get("name")) + "; WO=" + _reconciliation_audit_text(wo_name) + ".")
             wo, error = _reconciliation_audit_read("Work Order " + str(wo_name), lambda: frappe.get_doc("Work Order", wo_name))
             if error:
                 lines.append(error)
@@ -2080,7 +2086,7 @@ def _reconciliation_compact_trace(lines):
         heading, details = section[0], section[1:]
         # Stable priority, with lookup/error/ambiguity warnings ahead of samples.
         priority = lambda text: (-1 if text.startswith("WO(s)") else
-                                 0 if "Explicit Stock Entry.work_order" in text or text.startswith("Linked Stock Entry child:") else
+                                 0 if text.startswith(("Explicit Stock Entry.", "Linked Stock Entry child:")) else
                                  1 if any(word in text for word in ("unavailable", "ambiguous", "mismatch", "budget reached")) else
                                  2 if "Candidate manufacturing SE=" in text else 3 if text.startswith("SLE ") else 4)
         selected, used = [], 0
