@@ -47,6 +47,14 @@ These changes make the app more reliable for production use, especially for sell
 - Custom fields/doctypes from the original eSeller Suite app (this fork assumes they're installed).
 - Python libraries like `pycryptodome`, `requests`, `pytz` (already in ERPNext environments).
 
+### ERPNext v15 Sales Invoice mapping
+
+When [the eSeller Sales Order override](eseller_suite/eseller_suite/custom_script/sales_order/sales_order.py) handles invoice mapping, the third argument is the ERPNext mapping options dictionary or JSON string. A nonempty `filtered_children` list restricts eligible lines to those Sales Order Item names. Missing or empty lists retain all eligible lines. Invalid selections stop mapping. The public mapper checks permissions. Only the internal AFN submission path uses the private mapper with the permission override.
+
+[Workflow Automation](https://github.com/caseclub/workflow_automation/blob/latest_release/workflow_automation/hooks.py) registers the same upstream route. Frappe uses the last registered override. Check which app handles the route on the staging site. This change leaves hook order unchanged.
+
+On staging, map a submitted order with two billable lines and select one. Verify the invoice contains only that row, carries the Amazon fields and excludes fully billed rows. Repeat without filters and with insufficient permissions. Confirm an AFN submission still creates its draft. No migration or new fields are required.
+
 ### ERPNext v15 stock balance compatibility
 
 Both [the Sales Order override](eseller_suite/eseller_suite/custom_script/sales_order/sales_order.py) and [the Amazon invoice helper](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/sales_order.py) import `get_stock_balance` from `erpnext.stock.utils`. Newer v15 releases no longer expose it through `stock_ledger`. Keep the item code, warehouse and invoice posting date together when checking stock. The submitting user needs the applicable Item and Warehouse permissions.

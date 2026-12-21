@@ -1,3 +1,7 @@
+"""Map Sales Orders to Amazon invoices and separate public selection from AFN draft creation."""
+
+import json
+
 import frappe
 from erpnext.accounts.party import get_party_account
 from erpnext.selling.doctype.sales_order.sales_order import SalesOrder
@@ -53,7 +57,7 @@ class SalesOrderOverride(SalesOrder):
         
         # Conditional: Create draft SI only for Amazon orders with amazon_order_id and fulfillment_channel == "AFN"
         if self.amazon_order_id and self.fulfillment_channel == "AFN":
-            sales_invoice = make_sales_invoice(source_name=self.name, target_doc=None, ignore_permissions=True)
+            sales_invoice = _map_sales_invoice(self.name, None, ignore_permissions=True)
 
             # The mapper can leave party fields blank on this customized SO -> SI path.
             # Without customer, ERPNext tax-withholding validation rejects the invoice.
@@ -158,8 +162,29 @@ class SalesOrderOverride(SalesOrder):
             failed_sync_record.remarks = "Failed to create temporary stock entry\n" + str(e)
             failed_sync_record.save(ignore_permissions=True)
 
+
 @frappe.whitelist()
-def make_sales_invoice(source_name, target_doc=None, ignore_permissions=False):
+def make_sales_invoice(source_name, target_doc=None, args=None):
+    """Accept ERPNext v15 mapper options without exposing the AFN permission override."""
+    if args is None:
+        args = frappe.flags.get("args")
+    if isinstance(args, str):
+        args = json.loads(args)
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        frappe.throw(frappe._("Expected Sales Invoice mapping options."))
+
+    selected = args.get("filtered_children", [])
+    if not isinstance(selected, list) or not all(isinstance(name, str) and name.strip() for name in selected):
+        frappe.throw(frappe._("Expected a list of Sales Order Item names."))
+    if isinstance(target_doc, dict):
+        target_doc = json.dumps(target_doc)
+    return _map_sales_invoice(source_name, target_doc, selected=frozenset(selected))
+
+
+def _map_sales_invoice(source_name, target_doc, *, selected=frozenset(), ignore_permissions=False):
+    """Keep Amazon field mapping and billing rules for the selected source rows."""
     def postprocess(source, target):
         set_missing_values(source, target)
         # Get the advance paid Journal Entries in Sales Invoice Advance
@@ -167,7 +192,7 @@ def make_sales_invoice(source_name, target_doc=None, ignore_permissions=False):
             target.set_advances()
 
     def set_missing_values(source, target):
-        target.flags.ignore_permissions = True
+        target.flags.ignore_permissions = ignore_permissions
         target.run_method("set_missing_values")
         target.run_method("set_po_nos")
         target.run_method("calculate_taxes_and_totals")
@@ -244,7 +269,8 @@ def make_sales_invoice(source_name, target_doc=None, ignore_permissions=False):
                     "parent": "sales_order",
                 },
                 "postprocess": update_item,
-                "condition": lambda doc: doc.qty
+                "condition": lambda doc: (not selected or doc.name in selected)
+                and doc.qty
                 and (doc.base_amount == 0 or abs(doc.billed_amt) < abs(doc.amount)),
             },
             "Sales Taxes and Charges": {"doctype": "Sales Taxes and Charges", "add_if_empty": True},
