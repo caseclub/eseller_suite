@@ -2,6 +2,16 @@ import frappe
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
+def _afn_indexes():
+	# Keep queue selection independent of completed history. No single-column
+	# property setters or changes to documents in the ERPNext tables.
+	frappe.db.add_index("Amazon AFN Settlement",
+		["settings", "company", "status", "next_check", "name"], "afn_due")
+	for dt in ("Sales Order", "Sales Invoice"):
+		if frappe.db.has_column(dt, "amazon_order_id"):
+			frappe.db.add_index(dt, ["amazon_order_id", "company", "docstatus"], "afn_order_lookup")
+
+
 def after_install():
 	create_custom_fields(get_item_custom_fields(), ignore_validate=True)
 	create_custom_fields(get_sales_order_custom_fields(), ignore_validate=True)
@@ -16,6 +26,7 @@ def after_install():
 	create_property_setters(get_stock_entry_detail_property_setters())
 	create_property_setters(get_stock_entry_property_setters())
 	create_property_setters(get_item_property_setters())
+	_afn_indexes()
 
 def after_migrate():
 	after_install()

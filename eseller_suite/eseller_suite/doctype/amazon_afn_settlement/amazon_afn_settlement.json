@@ -4,7 +4,7 @@
   "module": "eSeller Suite",
   "engine": "InnoDB",
   "creation": "2026-12-30 12:00:00.000000",
-  "modified": "2026-12-30 12:00:00.000000",
+  "modified": "2026-12-30 15:00:00.000000",
   "owner": "Administrator",
   "modified_by": "Administrator",
   "field_order": [
@@ -18,7 +18,8 @@
     "fulfillment",
     "commission",
     "net",
-    "status"
+    "status",
+    "next_check"
   ],
   "fields": [
     {
@@ -103,6 +104,13 @@
       "search_index": 1,
       "in_list_view": 1,
       "options": "Pending\nPartial\nChecked\nReview"
+    },
+    {
+      "fieldname": "next_check",
+      "fieldtype": "Datetime",
+      "label": "Next Reconciliation Check",
+      "read_only": 1,
+      "hidden": 1
     }
   ],
   "permissions": [

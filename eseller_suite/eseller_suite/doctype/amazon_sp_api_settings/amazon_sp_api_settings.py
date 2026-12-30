@@ -246,6 +246,8 @@ def _afn_separate_fee_gate(si, source_so, amz_setting_name: str | None):
 
 def _record_amazon_invoice_failure(invoice_name: str, message: str) -> None:
     """Persist/update one concise review record without creating duplicates on every retry."""
+    from .amazon_afn_alerts import invoice_review
+
     print(f"[AMZ-SI] {invoice_name}: {message}", flush=True)
     existing = frappe.db.get_value(
         "Amazon Failed Invoice Record", {"invoice_id": invoice_name}, ["name", "error"], as_dict=True
@@ -259,12 +261,14 @@ def _record_amazon_invoice_failure(invoice_name: str, message: str) -> None:
             frappe.db.set_value(
                 "Amazon Failed Invoice Record", existing.name, "error", message, update_modified=False
             )
+            invoice_review(invoice_name, message, existing.name)
         return
-    frappe.get_doc({
+    failure = frappe.get_doc({
         "doctype": "Amazon Failed Invoice Record",
         "invoice_id": invoice_name,
         "error": message,
     }).insert(ignore_permissions=True)
+    invoice_review(invoice_name, message, failure.name)
 
 
 def _invoice_terminal_review_reason(invoice_name: str) -> str | None:

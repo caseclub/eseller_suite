@@ -1,18 +1,30 @@
 """Reconcile new AFN orders from local settlement evidence, independent of report discovery."""
 
 from collections import Counter, defaultdict
+from datetime import timedelta
 from decimal import Decimal
+from time import monotonic
 
 import frappe
 from frappe.utils import now_datetime
 
+from . import amazon_afn_alerts as alerts
 from . import amazon_afn_fee_accounting as accounting
-from .amazon_afn_finance import CENT, SALE_FEES, amount, fee_differences, marker, posted_fees
+from .amazon_afn_finance import (
+    CENT, REQUIRED_FIELDS, REVIEW_DAYS, SALE_FEES, amount, fee_differences, marker, posted_fees,
+)
 from .amazon_settlement_fees import SALES_TYPES, is_canonical_amazon_order_id
 
 DOCTYPE = "Amazon AFN Settlement"
 BATCH = 500
 MAX_ADVANCE_ORDERS = 25
+PENDING_AGE = timedelta(days=14)
+PARTIAL_AGE = timedelta(days=45)
+BACKLOG_AGE = timedelta(hours=24)
+SLOW_SECONDS = 15 * 60
+PENDING_ALERT = "Amazon AFN Settlement Pending"
+PARTIAL_ALERT = "Amazon AFN Settlement Partial"
+FEE_ALERT = "Amazon AFN Settlement Fee Review"
 
 
 def _sales(rows):
@@ -39,7 +51,7 @@ def _sales(rows):
 def _eligible(order, settings):
     check = marker(order) or {}
     return (
-        order.fulfillment_channel == "AFN" and check.get("settings") == settings.name
+        isinstance(check, dict) and order.fulfillment_channel == "AFN" and check.get("settings") == settings.name
         and check.get("order") == order.amazon_order_id and order.company == settings.company
     )
 
@@ -50,7 +62,7 @@ def _orders(settings, ids):
         for order in frappe.get_all(
             "Sales Order",
             filters={"company": settings.company, "amazon_order_id": ["in", list(ids)]},
-            fields=["name", "company", "amazon_order_id", "docstatus", "currency", "conversion_rate",
+            fields=["name", "creation", "company", "amazon_order_id", "docstatus", "currency", "conversion_rate",
                     "fulfillment_channel", "custom_amazon_fee_snapshot", "custom_amazon_fee_accounting",
                     "custom_amazon_fee_je"],
         ):
@@ -85,14 +97,14 @@ def capture_sales(settings, je, rows):
             f"{je.name}-{oid}", now, now, frappe.session.user, frappe.session.user,
             settings.name, settings.company, je.name, str(je.cheque_no), oid,
             je.accounts[0].account_currency, sums["principal"], sums["5315-02"],
-            sums["5315-03"], sums["net"], "Pending",
+            sums["5315-03"], sums["net"], "Pending", now,
         ))
     if records:
         frappe.db.bulk_insert(
             DOCTYPE,
             fields=["name", "creation", "modified", "owner", "modified_by", "settings", "company",
                     "journal_entry", "report_id", "amazon_order_id", "currency", "principal",
-                    "fulfillment", "commission", "net", "status"],
+                    "fulfillment", "commission", "net", "status", "next_check"],
             values=records, chunk_size=500,
         )
 
@@ -114,7 +126,7 @@ def _history(settings, ids):
     history = defaultdict(list)
     for row in frappe.db.sql("""
         SELECT a.name, a.amazon_order_id, a.journal_entry, a.report_id, a.currency, a.net,
-               a.fulfillment, a.commission, a.principal, a.status, j.cheque_no
+               a.fulfillment, a.commission, a.principal, a.status, a.creation, j.cheque_no
           FROM `tabAmazon AFN Settlement` a JOIN `tabJournal Entry` j ON j.name=a.journal_entry
          WHERE a.settings=%s AND a.company=%s AND j.company=a.company AND j.docstatus=1
            AND a.amazon_order_id IN %s
@@ -280,36 +292,107 @@ def _review_order(settings, order, history, invoices, by_invoice, journals, open
     return ("Review" if issues else "Checked"), issues
 
 
-def _process_batch(settings):
-    # A pending row is actionable only once both the settlement and an invoice exist.
-    # Late submissions remain discoverable without a date or report count cutoff.
-    ids = [row[0] for row in frappe.db.sql("""
-        SELECT a.amazon_order_id
-          FROM `tabAmazon AFN Settlement` a JOIN `tabJournal Entry` j ON j.name=a.journal_entry
-         WHERE a.status='Pending' AND a.settings=%s AND a.company=%s AND j.docstatus=1
-           AND a.amazon_order_id IN (SELECT amazon_order_id FROM `tabSales Invoice`
-                                    WHERE company=%s AND docstatus=1 AND is_return=0)
-         GROUP BY a.amazon_order_id ORDER BY MIN(a.modified), a.amazon_order_id LIMIT %s
-    """, (settings.name, settings.company, settings.company, BATCH))]
+def _due(settings, status, now, limit):
+    # Use the queue index before any invoice lookups. NULL includes open pre-migration
+    # rows once. A new report always has its own due date, even on a deferred order.
+    return frappe.db.sql("""
+        SELECT a.name, a.amazon_order_id, a.creation, a.next_check, a.journal_entry,
+               a.report_id, a.currency, a.principal, a.fulfillment, a.commission, a.net,
+               j.docstatus AS journal_status
+          FROM `tabAmazon AFN Settlement` a
+          LEFT JOIN `tabJournal Entry` j ON j.name=a.journal_entry AND j.company=a.company
+         WHERE a.settings=%s AND a.company=%s AND a.status=%s
+           AND (a.next_check IS NULL OR a.next_check<=%s)
+           AND (j.docstatus IS NULL OR j.docstatus<>2)
+         ORDER BY a.next_check, a.name LIMIT %s
+    """, (settings.name, settings.company, status, now, limit), as_dict=True)
+
+
+def _submitted_invoices(settings, ids):
     if not ids:
-        return
+        return {}
+    return dict(frappe.db.sql("""
+        SELECT amazon_order_id, MIN(creation) AS creation FROM `tabSales Invoice`
+         WHERE company=%s AND docstatus=1 AND is_return=0 AND amazon_order_id IN %s
+         GROUP BY amazon_order_id
+    """, (settings.company, tuple(ids))))
+
+
+def _wait_reason(group, settings, submitted, now):
+    if not group:
+        return "No Sales Order imported for this settlement."
+    if len(group) != 1:
+        return "Multiple Sales Orders match the Amazon order."
+    order = group[0]
+    if not _eligible(order, settings):
+        return "No matching AFN import marker. Verify the order and settings. Never enroll a legacy order."
+    check = marker(order)
+    if not order.docstatus and now - order.creation < timedelta(days=REVIEW_DAYS):
+        return None  # Legitimate importer hold. Its own review is due at day 45.
+    if order.docstatus != 1 or check.get("hold"):
+        return f"Sales Order unavailable for invoicing. Hold reason {check.get('hold') or 'check document status'}"
+    if not submitted:
+        return "No submitted sales invoice with the Amazon order ID."
+    return None
+
+
+def _process_batch(settings):
+    now = now_datetime()
+    pending = _due(settings, "Pending", now, BATCH)
+    partial = _due(settings, "Partial", now, 100)
+    ids = list(dict.fromkeys(row.amazon_order_id for row in pending + partial))
+    if not ids:
+        return []
     matches = _orders(settings, ids)
-    orders = [o for group in matches.values() for o in group if _eligible(o, settings)]
     history = _history(settings, ids)
-    open_credits = _open_credits(history)
+    submitted = _submitted_invoices(settings, {row.amazon_order_id for row in pending if row.journal_status == 1})
+    orders = [o for oid in submitted for o in matches[oid] if _eligible(o, settings)]
     posted = posted_fees(orders, settings.company) if orders else None
-    outcomes = defaultdict(list)
+    updates = defaultdict(list)
     reviews = []
+    resolved = []
     advance_orders = 0
-    for oid in ids:
+    delayed = []
+    waiting = defaultdict(list)
+    ready = {}
+    for row in pending:
+        oid = row.amazon_order_id
+        if row.journal_status != 1 or oid not in submitted:
+            waiting[oid].append(row)
+        else:
+            ready.setdefault(oid, row)
+
+    open_credits = _open_credits({oid: history[oid] for oid in ready})
+
+    # Preserve each pending credit, including when the order or invoice has not
+    # arrived yet. Rotate long waits out of the hot queue without ending retries.
+    for oid, rows in waiting.items():
+        old = [r for r in rows if r.creation <= now - PENDING_AGE]
+        retry = now + (timedelta(hours=6) if old else timedelta(minutes=50))
+        updates["Pending", "Pending", retry].extend(r.name for r in rows)
+        if old:
+            reason = ("Settlement journal missing or still in draft."
+                      if any(r.journal_status != 1 for r in old)
+                      else _wait_reason(matches[oid], settings, oid in submitted, now))
+            if reason:
+                reviews.append((oid, old, PENDING_ALERT, [reason], False))
+
+    for oid, row in ready.items():
         records = history[oid]
-        pending = [r.name for r in records if r.status == "Pending"]
-        if not pending:
+        names = [r.name for r in records if r.status == "Pending"]
+        if not names:
             continue
         eligible = [o for o in matches[oid] if _eligible(o, settings)]
-        if not eligible:
-            outcomes["Pending"].extend(pending)
+        if not eligible or (len(matches[oid]) == 1 and (
+                not eligible[0].docstatus or marker(eligible[0]).get("hold"))):
+            updates["Pending", "Pending", now + timedelta(hours=6)].extend(names)
+            if min(r.creation for r in records if r.status == "Pending") <= now - PENDING_AGE:
+                reason = _wait_reason(matches[oid], settings, True, now)
+                if reason:
+                    reviews.append((oid, records, PENDING_ALERT, [reason], False))
             continue
+        if max(row.next_check or row.creation, submitted[oid]) <= now - BACKLOG_AGE:
+            delayed.append(oid)
         if any(r.status == "Pending" and (r.journal_entry, oid) in open_credits for r in records):
             if advance_orders >= MAX_ADVANCE_ORDERS:
                 continue
@@ -323,32 +406,100 @@ def _process_batch(settings):
             status, issues = "Review", [str(exc)]
         except Exception:
             frappe.db.rollback()
-            status, issues = "Pending", [frappe.get_traceback()]
+            status, issues = "Pending", [frappe.get_traceback(with_context=False)]
         if issues:
-            reports = ", ".join(r.report_id for r in records)
-            reviews.append(f"{oid} / {eligible[0].name} / {reports}: " + " | ".join(issues))
-        outcomes[status].extend(pending)
+            reviews.append((oid, records, FEE_ALERT, issues, status == "Pending"))
+        else:
+            resolved.append((settings.name, oid, FEE_ALERT))
+        if oid not in waiting:
+            resolved.append((settings.name, oid, PENDING_ALERT))
+        if status in ("Checked", "Partial"):
+            resolved.append((settings.name, oid, PARTIAL_ALERT))
+        due = None
+        if status == "Pending":
+            due = now + timedelta(minutes=50)
+        elif status == "Partial":
+            due = now + PARTIAL_AGE
+        updates["Pending", status, due].extend(names)
         if status == "Checked":
-            outcomes[status].extend(r.name for r in records if r.status == "Partial")
-    # Only acknowledge the exact rows read above. A later report always
-    # schedules a new evaluation, including when it carries only a fee correction.
-    for status, names in outcomes.items():
+            updates["Partial", "Checked", None].extend(r.name for r in records if r.status == "Partial")
+
+    # This sweep is observational. It never replays a payment or changes a settled amount.
+    for oid in dict.fromkeys(r.amazon_order_id for r in partial):
+        records = history[oid]
+        names = [r.name for r in records if r.status == "Partial"]
+        if not names:
+            continue
+        if oid in ready:
+            updates["Partial", "Partial", now + timedelta(days=1)].extend(names)
+            continue
+        latest = max(r.creation for r in records)
+        if latest <= now - PARTIAL_AGE and not any(r.status in ("Review", "Pending") for r in records):
+            check = marker(matches[oid][0]) if matches[oid] else None
+            expected = check.get("principal") if isinstance(check, dict) else "unknown"
+            principal = sum(amount(r.principal) for r in records)
+            reviews.append((oid, records, PARTIAL_ALERT,
+                            [f"No new submitted report in 45 days. Principal {principal:.2f} vs order {expected}."], False))
+        updates["Partial", "Partial", max(now + timedelta(days=1), latest + PARTIAL_AGE)].extend(names)
+
+    # Allocation has its own transaction boundaries. Write notifications only after
+    # those commits/rollbacks, atomically with the status of the rows we examined.
+    for (previous, status, due), names in updates.items():
         if names:
             frappe.db.sql("""
-                UPDATE `tabAmazon AFN Settlement` SET status=%s, modified=%s
-                 WHERE name IN %s AND (status='Pending' OR (status='Partial' AND %s='Checked'))
-            """, (status, now_datetime(), tuple(names), status))
-    for i in range(0, len(reviews), 25):
-        frappe.log_error(title="Amazon AFN Settlement Fee Review", message="\n".join(reviews[i:i + 25]))
-    frappe.db.commit()
+                UPDATE `tabAmazon AFN Settlement` SET status=%s, modified=%s, next_check=%s
+                 WHERE name IN %s AND status=%s
+            """, (status, now, due, tuple(names), previous))
+    alerts.resolved(resolved)
+    for oid, records, title, issues, retry in reviews:
+        alerts.settlement_review(settings, oid, matches[oid], records, title, issues, retry=retry)
+    return delayed
+
+
+def _health(settings, condition, title, detail, action, *, retry=False):
+    key = (settings.name, "worker", title)
+    if condition:
+        alerts.notify(key, title, f"Company {settings.company}\n{alerts.link('Amazon SP API Settings', settings.name)}\n{detail}",
+                      action, ("Amazon SP API Settings", settings.name), evidence=condition, retry=retry)
+    else:
+        alerts.resolved([key])
 
 
 def reconcile_pending():
     """Hourly long worker. Never create invoices, settlement payments or repair journals."""
     for settings in frappe.get_all("Amazon SP API Settings", filters={"is_active": 1, "enable_sync": 1},
                                    fields=["name", "company"]):
+        started = monotonic()
         try:
-            _process_batch(settings)
-        except Exception:
+            meta = frappe.get_meta("Sales Order")
+            missing = [f for f in REQUIRED_FIELDS if not meta.has_field(f)]
+            _health(settings, missing, "Amazon AFN Configuration Review", f"Missing Sales Order fields {missing}",
+                    "Verify the eSeller Suite migration and AFN custom fields before retrying.")
+            frappe.db.commit()
+            if missing:
+                continue
+            delayed = _process_batch(settings)
+            elapsed = monotonic() - started
+            _health(settings, bool(delayed), "Amazon AFN Reconciliation Backlog",
+                    f"{len(delayed)} eligible orders in this batch waited at least 24 hours. Examples {delayed[:5]}",
+                    "Check Scheduled Job Log for reconcile_pending, long worker capacity and unapplied credits.")
+            _health(settings, elapsed >= SLOW_SECONDS, "Amazon AFN Reconciliation Slow",
+                    f"Batch took {elapsed:.0f} seconds.",
+                    "Inspect long worker load, database locks and the afn_due index before increasing batch sizes.")
+            alerts.resolved([(settings.name, "worker", "Amazon AFN Fee Check Failed")])
+            frappe.db.commit()
+        except Exception as exc:
             frappe.db.rollback()
-            frappe.log_error(title="Amazon AFN Fee Check Failed", message=frappe.get_traceback())
+            trace = frappe.get_traceback(with_context=False)
+            try:
+                _health(settings, [type(exc).__name__, str(exc)[:300]], "Amazon AFN Fee Check Failed", trace,
+                        "Check migrations and worker logs. Verify existing allocations before retrying.", retry=True)
+                frappe.db.commit()
+            except Exception:
+                frappe.db.rollback()
+                frappe.log_error(title="Amazon AFN Fee Check Failed",
+                                 message=(f"{settings.company} / {settings.name}\n{trace}\n"
+                                          f"{frappe.get_traceback(with_context=False)}\nNext step\n"
+                                          "Check migration, alert table and database availability before retrying."),
+                                 reference_doctype="Amazon SP API Settings", reference_name=settings.name)
+                frappe.db.commit()
