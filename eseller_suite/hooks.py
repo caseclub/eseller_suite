@@ -177,6 +177,7 @@ scheduler_events = {
          "eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_process_settlement_report.process_settlements",               # Amazon Settlement Report: Download and process recent amazon settlement reports
     ],
     "hourly_long": [
+        "eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_afn_settlements.reconcile_pending",
         "eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_sp_api_settings.schedule_get_order_details",                   # Amazon Orders Sync: Import Amazon orders from the current day (goes back to midnight from the night before)
         "eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_process_settlement_report.create_clearing_payment_entries",    # Amazon Settlement Clearing: Check for & create clearing payment entries (transfering from amazon clearing to bank of america)
         "eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_pay_process_settlement_report.process_settlement_reports"      # Amazon Pay Clearing: Transfers funds from the Amazon Pay Clearing Account to the default bank account & creates a journal entry with the fees. Runs at 1am daily    

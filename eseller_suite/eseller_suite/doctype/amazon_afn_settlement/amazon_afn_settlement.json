@@ -1,0 +1,120 @@
+{
+  "doctype": "DocType",
+  "name": "Amazon AFN Settlement",
+  "module": "eSeller Suite",
+  "engine": "InnoDB",
+  "creation": "2026-12-30 12:00:00.000000",
+  "modified": "2026-12-30 12:00:00.000000",
+  "owner": "Administrator",
+  "modified_by": "Administrator",
+  "field_order": [
+    "settings",
+    "company",
+    "journal_entry",
+    "report_id",
+    "amazon_order_id",
+    "currency",
+    "principal",
+    "fulfillment",
+    "commission",
+    "net",
+    "status"
+  ],
+  "fields": [
+    {
+      "fieldname": "settings",
+      "fieldtype": "Data",
+      "label": "Amazon SP API Settings",
+      "read_only": 1
+    },
+    {
+      "fieldname": "company",
+      "fieldtype": "Data",
+      "label": "Company",
+      "read_only": 1
+    },
+    {
+      "fieldname": "journal_entry",
+      "fieldtype": "Data",
+      "label": "Journal Entry",
+      "read_only": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "report_id",
+      "fieldtype": "Data",
+      "label": "Report ID",
+      "read_only": 1,
+      "in_list_view": 1
+    },
+    {
+      "fieldname": "amazon_order_id",
+      "fieldtype": "Data",
+      "label": "Amazon Order ID",
+      "read_only": 1,
+      "search_index": 1,
+      "in_list_view": 1
+    },
+    {
+      "fieldname": "currency",
+      "fieldtype": "Data",
+      "label": "Currency",
+      "read_only": 1,
+      "in_list_view": 1
+    },
+    {
+      "fieldname": "principal",
+      "fieldtype": "Currency",
+      "label": "Principal",
+      "read_only": 1,
+      "options": "currency",
+      "precision": "2"
+    },
+    {
+      "fieldname": "fulfillment",
+      "fieldtype": "Currency",
+      "label": "Fulfillment",
+      "read_only": 1,
+      "options": "currency",
+      "precision": "2"
+    },
+    {
+      "fieldname": "commission",
+      "fieldtype": "Currency",
+      "label": "Commission",
+      "read_only": 1,
+      "options": "currency",
+      "precision": "2"
+    },
+    {
+      "fieldname": "net",
+      "fieldtype": "Currency",
+      "label": "Net Sale",
+      "read_only": 1,
+      "in_list_view": 1,
+      "options": "currency",
+      "precision": "2"
+    },
+    {
+      "fieldname": "status",
+      "fieldtype": "Select",
+      "label": "Status",
+      "read_only": 1,
+      "search_index": 1,
+      "in_list_view": 1,
+      "options": "Pending\nPartial\nChecked\nReview"
+    }
+  ],
+  "permissions": [
+    {
+      "role": "System Manager",
+      "read": 1
+    },
+    {
+      "role": "Accounts Manager",
+      "read": 1
+    }
+  ],
+  "sort_field": "creation",
+  "sort_order": "DESC"
+}
