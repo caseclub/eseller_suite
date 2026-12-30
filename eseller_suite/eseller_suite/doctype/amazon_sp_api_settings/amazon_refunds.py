@@ -47,6 +47,9 @@ def refund_components(rows):
         label = refund_charge_label(kind, desc)
         if not label or label == "PRINCIPAL":
             raise RefundReview(f"Ambiguous refund component {kind!r} / {desc!r}")
+        # Normalize the exact V2 label before summing so signed shipping offsets still net.
+        if label == "SHIPPING":
+            label = "SHIPPINGCHARGE"
         charges[label] += amount
         if sku:
             details[sku][label] += amount
