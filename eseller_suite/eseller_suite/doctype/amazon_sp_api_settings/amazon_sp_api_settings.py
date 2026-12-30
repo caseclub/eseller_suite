@@ -673,6 +673,8 @@ def enq_si_submit(sales_orders=None, amz_setting_name: str | None = None):
                 check = marker(source_so)
                 if check:
                     ok, reason = _draft_si_matches_source_so(si, source_so)
+                    if si.get("allocate_advances_automatically") or si.get("advances"):
+                        ok, reason = False, "Unexpected invoice advances. Review Amazon payment links."
                     if source_so.docstatus != 1 or check.get("hold") or not ok:
                         _record_amazon_invoice_failure(
                             si.name, f"AFN finance review {source_so.name}: {check.get('hold') or reason}"

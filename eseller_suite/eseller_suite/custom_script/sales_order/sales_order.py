@@ -93,6 +93,10 @@ class SalesOrderOverride(SalesOrder):
 
                 if self.fulfillment_channel == "AFN":
                     sales_invoice.update_stock = 0
+                    if check:
+                        # A shared FBA customer can have advances for unrelated Amazon orders.
+                        sales_invoice.allocate_advances_automatically = 0
+                        sales_invoice.set("advances", [])
                 elif self.fulfillment_channel == "MFN":
                     sales_invoice.update_stock = 1
                 else:

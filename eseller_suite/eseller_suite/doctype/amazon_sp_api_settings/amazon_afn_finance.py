@@ -25,6 +25,10 @@ def stamp(so, settings, reason):
     # Keep the existing separate-fee snapshot and its accounting fingerprint intact.
     snapshot = parse_snapshot(so.custom_amazon_fee_snapshot) or {}
     snapshot["afn_check_v1"] = dict(settings=settings.name, order=so.amazon_order_id, hold=reason)
+    if not reason:
+        # Gross item amounts retain merchandise principal before invoice-level discounts.
+        principal = sum((amount(item.amount) for item in so.items), Decimal(0))
+        snapshot["afn_check_v1"]["principal"] = str(principal.quantize(CENT))
     so.custom_amazon_fee_snapshot = json.dumps(snapshot)
     so.custom_amazon_fee_status = queue_status(settings)
 
@@ -131,43 +135,15 @@ def note_shipment(summary, item):
 SALE_FEES = {"FBAPERUNITFULFILLMENTFEE": "5315-02", "COMMISSION": "5315-03"}
 
 
-def settlement_differences(settings, currency, groups):
-    """Read only the marked AFN cohort. Batch by document, so item joins cannot multiply fees."""
-    from .amazon_settlement_fees import SALES_TYPES
-
-    sales = {}
-    for oid, rows in groups.items():
-        charges = Counter()
-        has_sale = False
-        for row in rows:
-            if (row.get("transaction-type") or "").strip().lower() not in SALES_TYPES:
-                continue
-            label = (row.get("amount-description") or "").strip().upper()
-            has_sale = True
-            if label in SALE_FEES:
-                charges[SALE_FEES[label]] += amount(row["amount"])
-        if has_sale:
-            sales[oid] = charges
-    if not sales:
-        return
-
-    orders = frappe.get_all(
-        "Sales Order", filters={"company": settings.company, "fulfillment_channel": "AFN",
-                               "amazon_order_id": ["in", list(sales)], "docstatus": ["in", [0, 1]],
-                               "custom_amazon_fee_snapshot": ["like", '%"afn_check_v1"%']},
-        fields=["name", "amazon_order_id", "docstatus", "currency", "conversion_rate",
-                "custom_amazon_fee_snapshot", "custom_amazon_fee_accounting", "custom_amazon_fee_je"],
-    )
-    orders = [o for o in orders if (marker(o) or {}).get("settings") == settings.name]
-    if not orders:
-        return
+def posted_fees(orders, company):
+    """Read each submitted invoice and fee journal once per batch."""
     invoices = {}
     by_invoice = {}
     for so, si, ccy in frappe.db.sql("""
         SELECT DISTINCT i.sales_order, s.name, s.currency
         FROM `tabSales Invoice Item` i JOIN `tabSales Invoice` s ON s.name=i.parent
         WHERE i.sales_order IN %s AND s.company=%s AND s.docstatus=1 AND s.is_return=0
-    """, (tuple(o.name for o in orders), settings.company)):
+    """, (tuple(o.name for o in orders), company)):
         invoices.setdefault(so, []).append((si, ccy))
         by_invoice[si] = Counter()
     if by_invoice:
@@ -188,31 +164,26 @@ def settlement_differences(settings, currency, groups):
             JOIN `tabAccount` a ON a.name=d.account
             WHERE j.name IN %s AND j.company=%s AND j.docstatus=1 AND a.account_number IN %s
             GROUP BY j.custom_amazon_source_sales_order, j.name, a.account_number
-        """, (names, settings.company, tuple(SALE_FEES.values()))):
+        """, (names, company, tuple(SALE_FEES.values()))):
             journals.setdefault((so, je), Counter())[number] = amount(value)
+    return invoices, by_invoice, journals
 
-    for o in orders:
-        oid = o.amazon_order_id
-        matches = invoices.get(o.name, [])
-        if len(matches) != 1 or not o.docstatus:
-            yield f"{oid} / {o.name}: {len(matches)} submitted invoices, check pending allocation"
-            continue
-        si, ccy = matches[0]
-        prefix = f"{oid} / {o.name} / {si}"
-        if currency != ccy or currency != o.currency:
-            yield f"{prefix}: currency mismatch ({currency}, {o.currency}, {ccy})"
-            continue
-        journal = journals.get((o.name, o.custom_amazon_fee_je), Counter())
-        separate = o.custom_amazon_fee_accounting == FEE_ACCOUNTING_SEPARATE
-        rate = amount(o.conversion_rate) if separate or journal else 1
-        if rate <= 0:
-            yield f"{prefix}: invalid conversion rate"
-            continue
-        for number in SALE_FEES.values():
-            expected = sales[oid][number] * rate
-            invoiced = by_invoice[si][number] * rate
-            posted = invoiced + journal[number]
-            if abs(expected - posted) > CENT or (separate and invoiced):
-                unit = "base" if separate or journal else currency
-                yield (f"{prefix} {number} ({unit}): report {expected:.2f}, invoice {invoiced:.2f}, "
-                       f"fee JE {o.custom_amazon_fee_je or '-'} {journal[number]:.2f}")
+
+def fee_differences(order, si, totals, by_invoice, journals):
+    journal = journals.get((order.name, order.custom_amazon_fee_je), Counter())
+    separate = order.custom_amazon_fee_accounting == FEE_ACCOUNTING_SEPARATE
+    if separate and (order.name, order.custom_amazon_fee_je) not in journals:
+        yield "missing or unverified separate fee journal"
+        return
+    rate = amount(order.conversion_rate) if separate or journal else 1
+    if rate <= 0:
+        yield "invalid conversion rate"
+        return
+    for number in SALE_FEES.values():
+        expected = totals[number] * rate
+        invoiced = by_invoice[si][number] * rate
+        posted = invoiced + journal[number]
+        if abs(expected - posted) > CENT or (separate and invoiced):
+            unit = "base" if separate or journal else order.currency
+            yield (f"{number} ({unit}): cumulative {expected:.2f}, invoice {invoiced:.2f}, "
+                   f"fee JE {order.custom_amazon_fee_je or '-'} {journal[number]:.2f}")
