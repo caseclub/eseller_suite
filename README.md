@@ -176,7 +176,9 @@ On the first pass, `amazon_process_settlement_report.py` uses `amazon_settlement
 
 | Report detail | Posting |
 | --- | --- |
-| Monthly storage, inbound placement, removal return, disposal and liquidation | Existing Amazon SP API Settings links for each fee |
+| Monthly storage, inbound placement, removal return, disposal and liquidation brokerage | Existing Amazon SP API Settings links for each fee |
+| Liquidations / ItemPrice / Principal | 4232 Amazon Liquidation Proceeds (income) |
+| CAD FBAFees / FBA Inventory Storage Fee / Tax on Fee - General Sales and Use Tax | Configured monthly storage fee account (5315-13 at Case Club) |
 | Non-apparel and non-shoe customer returns processing by ASIN and period | 5315-29 Amazon Return Rate Adjustment |
 | Subscription Fee | 5315-30 Amazon Subscription Fee |
 | Inbound Defect Fee for shipments delivered to the wrong location | 5315-31 Amazon Inbound Defect Fee |
@@ -187,9 +189,13 @@ On the first pass, `amazon_process_settlement_report.py` uses `amazon_settlement
 
 The processor recognizes specific FBAFees amount types with Base or Base fee descriptions, including removal IDs that resemble customer orders. Legacy fee descriptions retain the customer order ID guard. Fee credits reverse the same expense. For adjustments, reversals and wrong-location fees, the processor checks the other-transaction row against the expected amount type and description. Other defect reasons remain visible for review.
 
-Numbered settlement fee lookups require the matching account name and an enabled, non-group USD expense account in the settlement company. They never create accounts. Before rollout, check these ledgers and the links in Amazon SP API Settings. To group long-term and monthly storage under 5315-13, point both storage renewal billing and storage fee to that account. No new custom fields are required.
+For new settlements, create **4232 – Amazon Liquidation Proceeds** under **4200 – Indirect Income** in Case Club. Enter `4232` as the account number and `Amazon Liquidation Proceeds` as the name. Use an active USD income ledger with Is Group unchecked. ERPNext supplies the company suffix. Positive proceeds credit this ledger and reversals debit it. Brokerage stays separate on 5315-19. Missing, duplicate or invalid setup leaves the proceeds in miscellaneous for review. The CAD rule treats the specified seller storage tax as a nonrecoverable expense. It does not apply to other fee taxes or buyer taxes.
 
-Review **Amazon Settlement Fee Review** in Error Log for missing mappings, unknown activity or a nonzero miscellaneous balance. It summarizes up to 20 groups per report, including rows without order IDs and offsetting unknowns. Only the remaining balance posts to the configured miscellaneous account. The processor does not rebuild existing settlement journals.
+Numbered expense lookups require the matching account name and an enabled, non-group USD expense account in the settlement company. They never create accounts. Before rollout, check these ledgers and the links in Amazon SP API Settings. To group long-term and monthly storage under 5315-13, point both storage renewal billing and storage fee to that account. No new custom fields are required.
+
+Review **Amazon Settlement Fee Review** in Error Log for missing mappings, unknown activity or a nonzero miscellaneous balance. It summarizes up to 20 groups per report, including rows without order IDs and offsetting unknowns. A one-cent CAD or MXN conversion difference goes to the configured Round Off account (5212 at Case Club) only when all rows are classified and the source amounts and posting totals both match the payout in the original currency. It counts toward the USD 1.00 rounding limit. All other residuals stay in miscellaneous for review. These rules run only when creating a new settlement journal. There is no migration, backfill or reclassification of existing drafts or submitted documents.
+
+On an isolated bench, verify a USD 3.91 liquidation credit and a USD 1.29 brokerage charge post separately. Disable 4232 and check for a fee review and the credit in miscellaneous. Check a CAD 0.19 storage tax and its reversal against 5315-13. Verify both signs of a one-cent conversion difference against Round Off. Repeat with a payout mismatch or offsetting unknowns and confirm the warning remains.
 
 For regression review, reconcile a new report against the payout in an isolated bench. Check that both fee formats use the same ledger, reversals reduce expenses, and a fully mapped USD report has no miscellaneous line. Check that a wrong-location charge reaches 5315-31 and that a missing defect account leaves only that charge for review. Repeat the report to verify that late allocation creates no second settlement journal.
 

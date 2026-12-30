@@ -960,6 +960,7 @@ def fetch_settlement_rows(settings, report: dict) -> list[dict]:
             r["amount"] = float(raw_amt) if raw_amt else 0.0
         except ValueError:
             r["amount"] = 0.0
+            r["_invalid_settlement_amount"] = True
             if (r.get("transaction-type") or "").strip().lower() in REFUND_TYPES:
                 r["_invalid_refund_amount"] = True
 
@@ -1289,6 +1290,31 @@ def create_credit_note_for_refund(
 # ────────────────────────────────────────────────────────────────────
 #  Journal-Entry builder  —  single net-deposit + optional fee lines
 # ────────────────────────────────────────────────────────────────────
+def _liquidation_proceeds_account(company):
+    """Use only the dedicated income ledger. Missing or ambiguous setup goes to fee review."""
+    chart = {}
+    for row in frappe.get_all(
+        "Account",
+        filters={"company": company, "account_number": ["in", ["4200", "4232"]]},
+        fields=[
+            "name", "account_number", "account_name", "parent_account",
+            "root_type", "account_currency", "is_group", "disabled",
+        ],
+    ):
+        if row.account_number in chart:
+            return None
+        chart[row.account_number] = row
+    parent, ledger = chart.get("4200"), chart.get("4232")
+    if (
+        parent and parent.is_group and not parent.disabled and parent.root_type == "Income"
+        and ledger and not ledger.is_group and not ledger.disabled and ledger.root_type == "Income"
+        and ledger.account_currency == "USD" and ledger.parent_account == parent.name
+        and ledger.account_name == "Amazon Liquidation Proceeds"
+    ):
+        return ledger.name
+    return None
+
+
 def _settlement_fee_accounts(settings):
     """Use existing SP-API links and resolve the additional ledgers once per report."""
     accounts = {
@@ -1300,6 +1326,7 @@ def _settlement_fee_accounts(settings):
         "COMPENSATED_CLAWBACK": settings.custom_amazon_compensated_clawback_account,
         "DISPOSALCOMPLETE": settings.custom_amazon_disposal_service_fee_account,
         "LIQUIDATIONSBROKERAGEFEE": settings.custom_amazon_liquidation_brokerage_fee_account,
+        "LIQUIDATION PROCEEDS": _liquidation_proceeds_account(settings.company),
     }
     # Do not use get_account(): ordinary non-tax lookups can create an account.
     by_number = {
@@ -1365,6 +1392,21 @@ def _check_settlement_rounding(context: str, difference: float, existing: float 
             f"proposed adjustment USD {difference:+.6f} (credit positive), total USD {total:.6f}. "
             f"Limit USD {_ROUNDING_LIMIT_USD:.2f}. Review the settlement before retrying."
         )
+
+
+def _native_settlement_matches(rows, transfer_row, currency, orders, reimbursements, fees):
+    """Check both source and classified totals before treating a USD cent as conversion rounding."""
+    payout = transfer_row["amount"]
+    # Classification sums floats. Allow only summation noise in the original currency.
+    if abs(fsum([orders, reimbursements, -payout, -fsum(fees.values())])) >= 1e-7:
+        return False
+    detail = Decimal(0)
+    for row in rows:
+        if row.get("_invalid_settlement_amount") or (row.get("currency") or "").strip().upper() not in ("", currency):
+            return False
+        if row is not transfer_row:
+            detail += Decimal(str(row["amount"]))
+    return detail == Decimal(str(payout))
 
 
 def _draft_rounding_total(je, rounding_account: str) -> float:
@@ -1755,7 +1797,7 @@ def build_je(
                 line.update({"debit_in_account_currency": -reimb_usd})
             non_ar_lines.append(line)
         # ──────────────────────────────────────────────
-        # 4) A fee reversal credits the same account and increases the net payout.
+        # 4) Debit-positive buckets also handle income. Positive proceeds credit 4232.
         for desc, amt_usd in special_fee_usd.items():
             if abs(amt_usd) < 0.01:
                 continue
@@ -1767,17 +1809,26 @@ def build_je(
                 "user_remark": desc.title(),
             })
 
-        # 5) Only the balancing residual goes to miscellaneous fulfillment fees.
-        _warn_unknown_settlement_rows(rpt_id, settlement_ccy, unknown, fees_usd)
+        # 5) Never suppress unknowns, even when their charges and credits cancel.
+        fx_cent = (
+            abs(fees_usd) == 0.01 and not unknown
+            and settlement_ccy in {"CAD", "MXN"} and rate > 0 and rate != 1
+            and repo.amz_setting.custom_round_off_account
+            and _native_settlement_matches(
+                rows, transfer_row, settlement_ccy, order_net_native, reimb_native, special_fee_native
+            )
+        )
+        if not fx_cent:
+            _warn_unknown_settlement_rows(rpt_id, settlement_ccy, unknown, fees_usd)
         if abs(fees_usd) >= 0.01:
+            side = "debit_in_account_currency" if fees_usd > 0 else "credit_in_account_currency"
             line = {
                 "account": repo.amz_setting.custom_amazon_miscellaneous_fulfillment_fees_account,
                 "exchange_rate": 1,
+                side: abs(fees_usd),
             }
-            if fees_usd > 0:
-                line.update({"debit_in_account_currency": fees_usd})
-            else:
-                line.update({"credit_in_account_currency": -fees_usd})
+            if fx_cent:
+                line.update(account=repo.amz_setting.custom_round_off_account, user_remark=_FX_ROUNDING_REMARK)
             non_ar_lines.append(line)
         # ──────────────────────────────────────────────
         # Add rounding adjustment line if totals don't balance
@@ -1789,7 +1840,9 @@ def build_je(
             * flt(line.get('exchange_rate', 1))
             for line in all_lines
         )
-        _check_settlement_rounding(f"Report {rpt_id}. Draft creation blocked", difference)
+        _check_settlement_rounding(
+            f"Report {rpt_id}. Draft creation blocked", difference, existing=abs(fees_usd) if fx_cent else 0.0
+        )
         difference = round(difference, 2)
         if abs(difference) > 0:
             rounding_account = repo.amz_setting.custom_round_off_account
