@@ -10,6 +10,7 @@ ORDER_TYPES = SALES_TYPES | REFUND_TYPES
 # Map the current amount-type to the same posting key as the legacy description.
 _FBA_BASE_FEES = {
     "FBA INVENTORY STORAGE FEE": "STORAGE FEE",
+    "FBA LONG TERM STORAGE FEE": "STORAGERENEWALBILLING",
     "FBA INBOUND PLACEMENT SERVICE FEE": "FBA INBOUND PLACEMENT SERVICE FEE",
     "FBA REMOVAL ORDER: RETURN FEE": "REMOVALCOMPLETE",
     "FBA REMOVAL ORDER: DISPOSAL FEE": "DISPOSALCOMPLETE",
@@ -43,12 +44,24 @@ def _fee_key(transaction, kind, description, linked):
         return _FBA_BASE_FEES.get(kind)
     if linked:
         return None
+    if transaction == "other-transaction":
+        if kind == "OTHER-TRANSACTION" and description in {
+            "INBOUND TRANSPORTATION FEE - ADJUSTMENT",
+            "INBOUND TRANSPORTATION FEE - REVERSAL",
+        }:
+            return "INBOUND TRANSPORTATION FEE"
+        if (
+            kind == "INBOUND DEFECT FEE"
+            and description == "INBOUND DEFECT FEE - SHIPMENTS DELIVERED TO THE WRONG LOCATION"
+        ):
+            return "INBOUND DEFECT FEE"
     if transaction in {"other-transaction", "amazonfees"}:
         if description == "SUBSCRIPTION FEE" or (
             kind == "SUBSCRIPTION FEE" and description in {"BASE", "BASE FEE"}
         ):
             return "SUBSCRIPTION FEE"
-    if description in {"SUBSCRIPTION FEE", "RETURN RATE ADJUSTMENT"}:
+    # These posting keys require the specific report fields checked above.
+    if description in {"SUBSCRIPTION FEE", "RETURN RATE ADJUSTMENT", "INBOUND DEFECT FEE"}:
         return None
     return description
 
