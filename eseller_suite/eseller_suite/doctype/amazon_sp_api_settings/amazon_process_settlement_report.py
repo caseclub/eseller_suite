@@ -9,12 +9,16 @@ from datetime import datetime, timedelta, timezone, date
 import time
 import re
 from math import fsum, isfinite
+from decimal import Decimal
 import frappe
 from frappe.model.document import Document
 from frappe.utils import flt, add_days, cint, getdate
 from erpnext.accounts.party import get_party_account
 from erpnext.accounts.utils import reconcile_against_document
 from .amazon_repository import _sp_get, AmazonRepository
+from .amazon_refunds import (
+    RefundReview, check_amount, check_credit_note, number, refund_components, refund_lines,
+)
 from .amazon_settlement_fees import (
     ORDER_TYPES, REFUND_TYPES, SALES_TYPES, classify_fees,
     is_canonical_amazon_order_id as _is_canonical_amazon_order_id,
@@ -955,6 +959,8 @@ def fetch_settlement_rows(settings, report: dict) -> list[dict]:
             r["amount"] = float(raw_amt) if raw_amt else 0.0
         except ValueError:
             r["amount"] = 0.0
+            if (r.get("transaction-type") or "").strip().lower() in REFUND_TYPES:
+                r["_invalid_refund_amount"] = True
 
         rows.append(r)
 
@@ -1055,7 +1061,12 @@ def get_account(settings, name: str) -> str:
     if key in cache:
         return cache[key]
 
-    account_name = frappe.db.get_value("Account", {"account_name": f"Amazon {name}"})
+    account_name = frappe.db.get_value("Account", {
+        "company": settings.company, "account_name": f"Amazon {name}",
+        "disabled": 0, "is_group": 0,
+    })
+    if not account_name and ("TAX" in name or "VAT" in name):
+        raise RefundReview(f"No active Amazon {name} ledger for {settings.company}")
     if not account_name:
         new_account = frappe.new_doc("Account")
         new_account.account_name = f"Amazon {name}"
@@ -1068,66 +1079,50 @@ def get_account(settings, name: str) -> str:
     cache[key] = account_name
     return account_name
 
-# ──────────────────────────────────────────
-# Helper: Create and submit a Credit Note for partial/full refund (unchanged, but now called with non-return SI)
-# ──────────────────────────────────────────
-def create_credit_note_for_refund(settings, si_name: str, refund_amount: float, post_dt: str, order_id: str, marketplace_name: str, merchant_order_id: str, order_rows: list[dict], report_id: str) -> str | None:
-    """
-    Create a linked Credit Note (CN) for an Amazon refund from settlement data.
-    
-    Accounting logic:
-    - Aggregates per-SKU principal refunds as negative-qty items (rate positive, qty negative).
-    - Aggregates ALL non-principal refund components (e.g., shipping, taxes, promotions, commissions) 
-      including any order-level (no-SKU) rows as 'Actual' taxes/charges lines with signs preserved 
-      from the report (typically negative for refunds).
-    - Maps each unique amount-description to an account via get_account().
-    - Relies strictly on settlement report rows for totals; no rounding or adjustments applied.
-      The CN grand_total should naturally match -refund_amount based on the rows provided.
 
-    Idempotency: Skips if a matching CN (same return_against, order_id, grand_total) exists.
-    No stock impact: Purely financial (update_stock=0).
-    """
+def create_credit_note_for_refund(
+    settings, si_name: str, refund_amount: float, post_dt: str, order_id: str,
+    marketplace_name: str, merchant_order_id: str, order_rows: list[dict],
+    report_id: str, settlement_ccy: str,
+) -> str | None:
+    """Build only new report/order credit notes, on first pass or late allocation."""
     try:
-        # Filter to refund rows before loading the full source Sales Invoice document.
-        refund_rows = [r for r in order_rows if (r.get("transaction-type") or "").strip().lower() in REFUND_TYPES]
+        refund_rows = [
+            r for r in order_rows
+            if (r.get("transaction-type") or "").strip().lower() in REFUND_TYPES
+        ]
         if not refund_rows:
-            print(f"[SETT] No refund rows for {order_id}; skipping CN creation")
             return None
 
-        # Idempotency must be the cheapest operation. return_against uniquely identifies the
-        # source invoice, so company is redundant here and no full SI load is required.
-        existing_cn_name = frappe.db.get_value(
-            "Sales Invoice",
-            {
-                "return_against": si_name,
-                "amazon_order_id": order_id,
-                "docstatus": 1,
-                "is_return": 1,
-                "custom_amazon_settlement_report_id": report_id,
-            },
-            "name",
+        # Serialize retries on the source invoice. Recheck after locking because
+        # the batch prefetch may predate a concurrent worker's submission.
+        # Keep the indexed return_against filter on this per-invoice locking read.
+        frappe.db.sql("SELECT name FROM `tabSales Invoice` WHERE name=%s FOR UPDATE", (si_name,))
+        existing = frappe.db.sql(
+            """SELECT name, docstatus FROM `tabSales Invoice`
+               WHERE return_against=%s AND amazon_order_id=%s AND custom_amazon_settlement_report_id=%s
+                 AND is_return=1 AND docstatus IN (0,1)
+               ORDER BY docstatus DESC LIMIT 1 FOR UPDATE""",
+            (si_name, order_id, report_id),
         )
-        if existing_cn_name:
-            print(f"[SETT] Existing CN {existing_cn_name} found for refund on {si_name} (order {order_id}, report {report_id}); skipping creation")
-            return existing_cn_name
+        if existing:
+            if not existing[0][1]:
+                raise RefundReview(f"Review existing draft {existing[0][0]} before retrying")
+            return existing[0][0]
 
         si = frappe.get_doc("Sales Invoice", si_name)
-        if si.is_return:
-            frappe.throw("Cannot create Credit Note from another Credit Note.")
+        if (
+            si.is_return or si.docstatus != 1 or si.company != settings.company
+            or si.currency != settlement_ccy or si.amazon_order_id != order_id
+        ):
+            raise RefundReview(f"Expected submitted sale for {order_id} in {settings.company} ({settlement_ccy})")
 
-        # Compute the actual refund magnitude from refund rows (positive value)
-        computed_refund_amount = -sum(flt(r['amount']) for r in refund_rows)
-        
-        # Group refund rows by SKU (including empty SKU for order-level if any)
-        groups_by_sku = defaultdict(list)
-        for r in refund_rows:
-            sku = r.get('sku', '').strip()
-            groups_by_sku[sku].append(r)  # Includes '' as a key for no-SKU rows
-        
-        if not groups_by_sku:
-            print(f"[SETT] No grouped rows for {order_id}; skipping CN creation")
-            return None
-        
+        products, charges, details = refund_components(refund_rows)
+        expected_total = sum(number(r["amount"]) for r in refund_rows)
+        check_amount("Settlement refund", -refund_amount, expected_total)
+        if expected_total >= 0:
+            raise RefundReview(f"Expected negative refund, received {expected_total}")
+
         # Create linked Credit Note
         cn = frappe.new_doc("Sales Invoice")
         cn.customer = si.customer
@@ -1140,109 +1135,55 @@ def create_credit_note_for_refund(settings, si_name: str, refund_amount: float, 
         cn.return_against = si_name  # Link to original SI
         cn.update_stock = 0
         
-        # Collect all non-principal charges (doc-level aggregate, including no-SKU)
-        charges = defaultdict(float)
-        remark_details = []  # For per-SKU fee breakdown in user_remark
-        
-        # Per-SKU: Add items and collect per-SKU non-principal charges
-        items_added = 0
-        for sku, group_rows in groups_by_sku.items():
-            if not sku:  # Skip empty SKU here; handle order-level separately below
-                continue
-            
-            # Compute principal amount for this SKU (positive)
-            principal_rows = [r for r in group_rows if 
-                              ('principal' in r.get('amount-description', '').lower() or 'principal' in r.get('amount-type', '').lower())]
-            principal_amount = -sum(flt(r['amount']) for r in principal_rows)  # Flip to positive
-            if principal_amount <= 0:
-                continue  # Skip zero/negative principal
-            
-            # Find matching item in SI by item_name == sku
-            matching_item = next((item for item in si.items if item.item_name.strip() == sku), None)
-            if not matching_item:
-                frappe.log_error(f"No matching item in SI {si_name} for SKU {sku} (order {order_id}); skipping", "Amazon Settlement CN Item Match")
-                continue
-            
-            # Compute refunded qty and rate, respecting UOM integer requirement
-            original_rate = flt(matching_item.rate)
-            positive_qty = principal_amount / original_rate if original_rate != 0 else 1.0  # Fallback to 1 if rate=0
-            whole_number_required = (  # cached: same UOMs repeat across every CN line
-                frappe.get_cached_value("UOM", matching_item.uom, "must_be_whole_number")
-                if matching_item.uom else 0
-            ) or 0
-            
-            if whole_number_required:
-                rounded_qty = round(positive_qty)  # Round to nearest integer
-                if rounded_qty == 0 and principal_amount > 0:
-                    rounded_qty = 1  # Handle tiny refunds
-                adjusted_rate = principal_amount / rounded_qty if rounded_qty != 0 else principal_amount  # Fallback
-                refunded_qty = -rounded_qty
-                rate_to_use = adjusted_rate
-            else:
-                refunded_qty = -positive_qty
-                rate_to_use = original_rate
-            
-            # Add item to CN
-            cn.append("items", {
-                "item_code": matching_item.item_code,
-                "item_name": matching_item.item_name,
-                "description": matching_item.description,
-                "qty": refunded_qty,
-                "uom": matching_item.uom,
-                "rate": rate_to_use,  # Adjusted if needed
-                "income_account": matching_item.income_account,
-                "cost_center": matching_item.cost_center,
-                "warehouse": matching_item.warehouse,
-            })
-            items_added += 1
-            
-            # Collect per-SKU non-principal charges
-            sku_charges = defaultdict(float)
-            for r in group_rows:
-                if not ('principal' in r.get('amount-description', '').lower() or 'principal' in r.get('amount-type', '').lower()):
-                    desc = r.get('amount-description', '').strip().upper()
-                    amt = flt(r['amount'])
-                    if abs(amt) < 0.01:  # Skip tiny noise
-                        continue
-                    sku_charges[desc] += amt
-                    charges[desc] += amt  # Aggregate doc-level
-            
-            # Build per-SKU remark detail
-            if sku_charges:
-                sku_remark = f"Refund for SKU {sku}: " + ", ".join(f"{desc} {amt:.2f}" for desc, amt in sku_charges.items() if abs(amt) >= 0.01)
-                remark_details.append(sku_remark)
-        
-        if items_added == 0:
-            print(f"[SETT] No items added to CN for {order_id}; skipping creation")
-            return None
-        
-        # Handle order-level (no-SKU) non-principal charges if any
-        order_level_rows = groups_by_sku.get('', [])  # '' key for no-SKU
-        for r in order_level_rows:
-            if 'principal' in r.get('amount-description', '').lower() or 'principal' in r.get('amount-type', '').lower():
-                continue  # Skip any misplaced principals (shouldn't happen)
-            desc = r.get('amount-description', '').strip().upper()
-            amt = flt(r['amount'])
-            if abs(amt) < 0.01:  # Skip tiny noise
-                continue
-            charges[desc] += amt  # Add to doc-level aggregate
-        
-        # Add aggregated charges as taxes/charges (use SI cost_center if available)
-        default_cost_center = si.items[0].cost_center if si.items else ""
-        for desc, amt in charges.items():
-            if abs(amt) < 0.01:
-                continue
+        cn.disable_rounded_total = 1
+        expected_items = {}
+        expected_qty = {}
+        for sku, rows in products.items():
+            matches = [i for i in si.items if (i.item_name or "").strip() == sku]
+            if len(matches) != 1:
+                raise RefundReview(f"{sku}: found {len(matches)} matching invoice items")
+            item = matches[0]
+            expected_items[sku] = sum(number(r["amount"]) for r in rows)
+            lines = refund_lines(sku, rows, item)
+            expected_qty[sku] = -sum(q for q, _ in lines)
+            if len(lines) > 1:
+                # ERPNext validates each return row independently. Check both parts
+                # together against earlier submitted returns before splitting cents.
+                returned = frappe.db.sql(
+                    """SELECT COALESCE(SUM(ABS(i.qty)),0)
+                       FROM `tabSales Invoice Item` i JOIN `tabSales Invoice` c ON c.name=i.parent
+                       WHERE c.return_against=%s AND c.is_return=1 AND c.docstatus=1 AND i.item_code=%s""",
+                    (si_name, item.item_code),
+                )[0][0]
+                if number(returned) + abs(expected_qty[sku]) > number(item.qty):
+                    raise RefundReview(f"{sku}: insufficient returnable quantity")
+            for qty, rate in lines:
+                cn.append("items", {
+                    "item_code": item.item_code,
+                    "item_name": item.item_name,
+                    "description": item.description,
+                    "qty": -qty,
+                    "uom": item.uom,
+                    "rate": float(rate),
+                    "income_account": item.income_account,
+                    "cost_center": item.cost_center,
+                    "warehouse": item.warehouse,
+                })
+
+        expected_charges = defaultdict(Decimal)
+        for desc, amount in charges.items():
             account = get_account(settings, desc)
+            expected_charges[account] += amount
             cn.append("taxes", {
                 "charge_type": "Actual",
                 "account_head": account,
                 "description": desc.title(),
                 "included_in_print_rate": 0,
                 "rate": 0,
-                "tax_amount": amt,  # Preserve sign from report (negative)
-                "cost_center": default_cost_center,
+                "tax_amount": float(amount),
+                "cost_center": si.items[0].cost_center,
             })
-        
+
         # Separate-Fee invoices exclude seller fees, so a refund that reverses fees must be
         # checked against the fee snapshot (and native return rules) before a CN is posted.
         # Unsupported cases are deferred explicitly; legacy invoices keep the existing flow.
@@ -1255,16 +1196,18 @@ def create_credit_note_for_refund(settings, si_name: str, refund_amount: float, 
             ]
             refund_ok, refund_reason = _validate_refund_for_marked_invoice(si, dict(charges_by_account), refunded_items)
             if not refund_ok:
+                _rollback_for_error()
                 _log_error_resilient(
                     "Amazon Settlement Refund Deferred (Separate Fee JE)",
                     f"Refund for Amazon order {order_id} against Separate-Fee invoice {si_name} "
                     f"(report {report_id}) was NOT posted: {refund_reason}",
                 )
+                frappe.db.commit()
                 return None
 
-        # Compute totals (no diff check or rounding; rely on report data)
         cn.calculate_taxes_and_totals()
-               
+        check_credit_note(cn, expected_items, expected_qty, expected_charges, expected_total)
+
         # Stamp fields. marketplace-name identifies the storefront, not who fulfilled it.
         cn.remarks = ""  # Initialize to empty string for safe appending
         fulfillment_channel = (get_sales_order_context(order_id).fulfillment_channel or "").upper()
@@ -1282,18 +1225,38 @@ def create_credit_note_for_refund(settings, si_name: str, refund_amount: float, 
         cn.amazon_order_id = order_id
         cn.custom_amazon_settlement_report_id = report_id
         
-        # Append per-SKU remark details
-        if remark_details:
-            cn.remarks += "\n" + "\n".join(remark_details)
-        
+        for sku, components in details.items():
+            breakdown = ", ".join(f"{k} {v:.2f}" for k, v in components.items() if v)
+            if breakdown:
+                cn.remarks += f"\nRefund for SKU {sku}: {breakdown}"
+
+        # Frappe validation and hooks can recalculate the document. Keep insertion
+        # and submission in one transaction until the final values are verified.
         cn.insert(ignore_permissions=True)
+        check_credit_note(cn, expected_items, expected_qty, expected_charges, expected_total)
         cn.submit()
+        if cn.docstatus != 1:
+            raise RefundReview("Credit note was not submitted inline")
+        check_credit_note(cn, expected_items, expected_qty, expected_charges, expected_total)
         frappe.db.commit()
         print(f"[SETT] Created linked Credit Note {cn.name} for refund on {si_name} (order {order_id})")
         return cn.name
-    except Exception as e:
-        frappe.db.rollback()
-        frappe.log_error(f"Failed to create CN for SI {si_name} (order {order_id}): {frappe.get_traceback()}", "Amazon Settlement CN Creation")
+    except RefundReview as exc:
+        _rollback_for_error()
+        _log_error_resilient(
+            "Amazon Settlement Refund Blocked",
+            f"Report {report_id}, order {order_id}, invoice {si_name}, {settlement_ccy}: {exc}. "
+            "No new credit note posted. Reconcile the refund before retrying.",
+        )
+        frappe.db.commit()
+        return None
+    except Exception:
+        _rollback_for_error()
+        _log_error_resilient(
+            "Amazon Settlement CN Creation",
+            f"Report {report_id}, invoice {si_name}, order {order_id}: {frappe.get_traceback()}",
+        )
+        frappe.db.commit()
         return None
 
 # ────────────────────────────────────────────────────────────────────
@@ -1704,7 +1667,7 @@ def build_je(
             if si_name and refund_rows and not cn_name and refund_total_native > 0:
                 cn_name = create_credit_note_for_refund(
                     repo.amz_setting, si_name, refund_total_native, post_dt, order_id,
-                    marketplace_name, merchant_order_id, refund_rows, rpt_id,
+                    marketplace_name, merchant_order_id, refund_rows, rpt_id, settlement_ccy,
                 )
                 if cn_name:
                     existing_report_cn_by_order[order_id] = cn_name
@@ -3475,20 +3438,24 @@ def allocate_late_documents_for_settlement(
         if source_si and refund_rows and not report_cn_name:
             report_cn_name = create_credit_note_for_refund(
                 repo.amz_setting, source_si, refund_total_native, post_dt, order_id,
-                marketplace_name, merchant_order_id, refund_rows, rpt_id
+                marketplace_name, merchant_order_id, refund_rows, rpt_id, settlement_ccy
             )
-            if report_cn_name:
-                existing_report_cn_by_order[order_id] = report_cn_name
+            if not report_cn_name:
+                # Never apply a deferred refund to a different report's open credit.
+                continue
+            existing_report_cn_by_order[order_id] = report_cn_name
 
         if order_id not in debit_lines:
             continue
 
         cn_contexts = list(open_credit_notes_by_order.get(order_id, []))
-        if report_cn_name and all(cn.name != report_cn_name for cn in cn_contexts):
+        if report_cn_name:
+            # A newer refund must not consume an unrelated outstanding credit.
+            cn_contexts = [cn for cn in cn_contexts if cn.name == report_cn_name]
+        if report_cn_name and not cn_contexts:
             new_cn = get_invoice_receivable_context(report_cn_name)
-            if new_cn and new_cn.docstatus == 1 and flt(new_cn.outstanding_amount) < -0.01:
+            if new_cn and new_cn.docstatus == 1 and flt(new_cn.outstanding_amount) <= -0.01:
                 cn_contexts.append(new_cn)
-                cn_contexts.sort(key=lambda cn: (str(cn.posting_date or ""), cn.name))
 
         for cn in cn_contexts:
             cn_name = cn.name
