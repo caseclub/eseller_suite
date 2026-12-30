@@ -113,6 +113,14 @@ Review **Amazon Settlement Fee Review** in Error Log for missing mappings, unkno
 
 For regression review, reconcile a new report against the payout in an isolated bench. Check that both fee formats use the same ledger, reversals reduce expenses, and a fully mapped USD report has no miscellaneous line. Check that a wrong-location charge reaches 5315-31 and that a missing defect account leaves only that charge for review. Repeat the report to verify that late allocation creates no second settlement journal.
 
+### Settlement rounding safeguard
+
+The Amazon settlement worker allows up to **USD 1.00 per journal** across draft creation and final submission. It counts existing Round Off debits and credits by absolute value, plus the proposed adjustment in company currency. The limit also applies to balanced drafts awaiting submission. Ordinary Amazon fees and the miscellaneous fee balance are separate from rounding.
+
+If the limit is exceeded, check **Amazon Settlement Rounding Blocked** in Error Log for the report ID, stage, amounts and any draft ID. The worker skips draft creation or rolls back finalization and leaves the existing draft unsubmitted. Reconcile the Amazon payout, refunds, fees and currency conversions before retrying. Scheduled processing may retry the report. Submitted journals remain unchanged.
+
+In an isolated bench, check both signs at $1.00 and $1.01, a balanced draft with a large Round Off entry, and a $0.75 draft adjustment followed by a $0.26 exchange adjustment. Verify blocked cases leave an Error Log record and no submitted settlement.
+
 ## Configuration Tips
 - **Timezones**: Set your system's timezone in ERPNext (System Settings > Time Zone) to match your business (e.g., 'America/New_York').
 - **API Rate Limits**: Scripts include sleeps to avoid throttling; adjust if needed.
