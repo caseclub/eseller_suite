@@ -92,7 +92,7 @@ These changes make the app more reliable for production use, especially for sell
 
 ### Split shipments on Amazon-fulfilled orders
 
-The importer checks new Amazon-fulfilled (AFN) Sales Orders before submission. It writes an `afn_check_v1` marker on first save in the existing Sales Order `custom_amazon_fee_snapshot`. This identifies the Amazon settings and order and records the reason for a hold. The check uses the existing `custom_amazon_fee_status` and `custom_amazon_fee_last_retry` fields. Missing fields require review in Amazon Failed Sync Record. See `amazon_afn_fee_accounting.setup_custom_fields` for their definitions. Existing unmarked orders keep their previous processing paths. There is no historical backfill.
+The importer checks new Amazon-fulfilled (AFN) Sales Orders before submission. It writes an `afn_check_v1` marker on first save in the existing Sales Order `custom_amazon_fee_snapshot`. This identifies the Amazon settings and order and records the reason for a hold. The check uses the existing `custom_amazon_fee_status` and `custom_amazon_fee_last_retry` fields. Missing fields trigger an Error Log alert. The importer also records the failure in Amazon Failed Sync Record. See `amazon_afn_fee_accounting.setup_custom_fields` for their definitions. Existing unmarked orders keep their previous processing paths. There is no historical backfill.
 
 [The importer](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_repository.py) uses [the AFN checks](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_afn_finance.py) to compare each active SKU's order quantity and principal with all pages of shipment events. Currency must agree. Merchandise per SKU and total buyer charges after promotions must each reconcile within 0.01 in the order currency. Verified zero-value replacements can have no shipments. For a paid shipment without any item fee, allow 48 hours from Amazon's last order update before accepting a possible fee-free sale. Amazon can still post later fees.
 
@@ -100,7 +100,7 @@ A partial result leaves an item-only draft with no partial charges. Pending orde
 
 - Before day 14, wait at least six hours since the last modification.
 - From day 14 until day 45, wait at least 24 hours to allow for late shipment events.
-- At 45 days, stop automatic retries and flag the draft in Amazon Failed Sync Record. Previously reviewed drafts stay in review.
+- At 45 days, stop automatic retries and flag the draft in Amazon Failed Sync Record and Error Log. Previously reviewed drafts stay in review.
 
 On an isolated bench, verify that a 15-day-old marked draft waits through hour 23, retries at hour 24 and can submit when the final shipment arrives on day 31. Leave a second draft incomplete and verify one review at day 45 with no further automatic requests. This window applies only to marked drafts. It does not expand order discovery or limit settlement matching.
 
@@ -112,16 +112,32 @@ Compare the Orders API, shipment events and draft before explicitly retrying a r
 
 On first import of a new report the worker stores each eligible order's signed merchandise principal, fulfillment, commission and net sale in the same transaction as the draft settlement journal. Capture failure rolls back that draft for retry. Only submitted journals contribute. Refunds, cancelled journals and repeat downloads do not add to the sale. A shipment can settle before the order becomes available for import. Its totals can wait under the Amazon order ID, but only an order with the matching new importer marker can use them. Existing unmarked orders and merchant-fulfilled orders keep the previous allocation workflow.
 
-[The hourly worker](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_afn_settlements.py) checks up to 500 eligible order IDs per active settings record, including up to 25 orders with advances. The normal four-report discovery limit still applies to downloading new settlements. There is no age or report limit on checking locally captured payments once both the settlement and invoice have been submitted.
+[The hourly worker](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_afn_settlements.py) selects up to 500 due Pending rows and independently inspects up to 100 due Partial rows per active settings record. It processes at most 25 orders with open advances. It loads cumulative submitted history only for the selected orders. Checked and Review rows stay available for audit and later comparisons. Each new report is due immediately, even when an earlier row is waiting. The normal four-report discovery limit still applies to downloading new settlements. There is no age or report limit on checking locally captured payments once both the settlement and invoice have been submitted.
 
 The shared FBA customer can have unrelated advances. Automatic draft invoices for marked orders exclude customer-wide advance selection. The settlement worker uses ERPNext reconciliation on matching, unreferenced customer sale credits only. Before applying a credit it locks the journal, invoice, order and sale rows, verifies the exact source documents, party, account, currency and remaining report amount, and caps the allocation at the live outstanding balance. The existing exchange difference rules apply. Excess stays unapplied. Ambiguous links, duplicate reports and unexpected advances require review. Transient errors remain pending. No new payout or historical repair is created.
 
 Accounts Managers and System Managers can inspect Amazon AFN Settlement. Each row records the result for that report.
 
 - **Pending** waits for submission or the next retry.
-- **Partial** means cumulative principal is still below the order's merchandise value before discounts. The worker can apply a partial payment without raising a missing-fee alert. A later report prompts another comparison. Review old partial orders if the remaining shipment never settles.
+- **Partial** means cumulative principal is still below the order's merchandise value before discounts. The worker can apply a partial payment without raising a missing-fee alert. A later report prompts another comparison. An overdue partial result raises an Error Log alert without reapplying payments.
 - **Checked** means the cumulative fee comparison passed. For 5315-02 and 5315-03, the worker compares signed sale fees across all captured submitted reports with invoice charges and the linked separate fee journal, using the order conversion rate for company-currency journal rows. The tolerance is 0.01. This status does not certify that the invoice is paid.
 - **Review** flags an exception. Check **Amazon AFN Settlement Fee Review** in Error Log for order and report IDs. Compare all relevant reports and the invoice before making adjustments. A difference never creates an automatic fee correction. **Amazon AFN Fee Check Failed** indicates the batch needs another attempt.
+
+#### Monitoring AFN reconciliation in Error Log
+
+Search for **Amazon AFN** in Error Log. The [alert handlers](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_afn_alerts.py) include the cause, relevant document links and next steps. Settlement alerts include signed report totals, invoice balances and, for fee differences, the account, cumulative Amazon amount, invoice amount, fee journal amount and remaining difference. Verify existing allocations before taking action.
+
+- **Order Review** and **Invoice Review** surface new AFN finance reviews and new or changed invoice failures. Check the linked failure record and source documents.
+- **Settlement Fee Review** reports a confirmed exception immediately. Transient worker exceptions stay eligible for retry and escalate on the third consecutive matching failure.
+- **Settlement Pending** flags missing orders, invoices or unsubmitted journals after 14 days. An active marked draft can wait until its 45-day review. Waiting rows rotate through the queue. Older waits retry at six-hour intervals.
+- **Settlement Partial** flags an incomplete order after 45 days without a further submitted report. The worker checks overdue partial rows daily and leaves the original payments intact.
+- **Configuration Review**, **Reconciliation Backlog**, **Reconciliation Slow** and **Fee Check Failed** cover missing Sales Order fields, eligible work at least 24 hours overdue in the selected batch, a batch taking at least 15 minutes and worker exceptions. Monitor scheduler availability separately. A stopped job cannot report its own absence.
+
+The private [Amazon AFN Alert State](eseller_suite/eseller_suite/doctype/amazon_afn_alert_state/amazon_afn_alert_state.json) table stores hashes and retry counts for worker alerts. Unchanged alerts stay suppressed apart from the escalation above. Changed evidence or a recurrence after observed recovery can raise a new alert. Removing Error Log entries does not reset suppression.
+
+Migration adds the hidden `next_check` field, the alert state table, the `afn_due` index on Amazon AFN Settlement and `afn_order_lookup` indexes on Sales Order and Sales Invoice. Allow time for index creation on large sites. Open rows without a due date are eligible on the first pass. No closed history is enrolled or repaired. Verify indexes, the hourly long job and the backup plan before rollout.
+
+On an isolated bench, use EXPLAIN on the due query with a large Checked history. Confirm indexed selection, rotation past 500 waiting rows and the separate Partial limit. Verify a missing invoice at days 13 and 14, a held draft at days 44 and 45, a stale split settlement and recovery when a later report arrives. Check that repeated alerts stay quiet, a changed mismatch logs the new amounts and a recurring worker failure alerts after recovery.
 
 On an isolated bench, split a 6,000 sale across two reports with principal 3,000, fulfillment −400 and commission −450 each. Settle the first before the invoice exists and move it outside the four latest reports. Submit the invoice for 4,300. Verify one 2,150 payment and a Partial result. Submit the second report and verify zero outstanding, a Checked result and no fee alert. Repeat the job and check that no second allocation occurs. Repeat with a prior payment, excess advance, duplicate report, mismatched currency and a cancelled journal.
 
