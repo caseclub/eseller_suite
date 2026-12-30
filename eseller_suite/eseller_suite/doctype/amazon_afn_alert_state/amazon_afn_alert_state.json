@@ -1,0 +1,17 @@
+{
+  "doctype": "DocType",
+  "name": "Amazon AFN Alert State",
+  "module": "eSeller Suite",
+  "engine": "InnoDB",
+  "creation": "2026-12-30 15:00:00.000000",
+  "modified": "2026-12-30 15:00:00.000000",
+  "owner": "Administrator",
+  "modified_by": "Administrator",
+  "field_order": ["signature", "occurrences"],
+  "fields": [
+    {"fieldname": "signature", "fieldtype": "Data", "label": "Signature", "read_only": 1},
+    {"fieldname": "occurrences", "fieldtype": "Int", "label": "Consecutive observations", "read_only": 1}
+  ],
+  "permissions": [],
+  "track_changes": 0
+}

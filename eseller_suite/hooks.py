@@ -134,6 +134,9 @@ override_doctype_class = {
 # Hook on document methods and events
 
 doc_events = {
+    "Amazon Failed Sync Record": {
+        "after_insert": "eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_afn_alerts.sync_review",
+    },
     "Journal Entry": {
         "on_submit": "eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_process_settlement_report.shorten_remarks",
     },

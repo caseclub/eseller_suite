@@ -206,4 +206,5 @@ def fee_differences(order, si, totals, by_invoice, journals):
         if abs(expected - posted) > CENT or (separate and invoiced):
             unit = "base" if separate or journal else order.currency
             yield (f"{number} ({unit}): cumulative {expected:.2f}, invoice {invoiced:.2f}, "
-                   f"fee JE {order.custom_amazon_fee_je or '-'} {journal[number]:.2f}")
+                   f"fee JE {order.custom_amazon_fee_je or '-'} {journal[number]:.2f}, "
+                   f"Amazon minus posted {expected - posted:.2f}")
