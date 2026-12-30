@@ -8,6 +8,7 @@ import csv, io, json, base64, hashlib, requests
 from datetime import datetime, timedelta, timezone, date
 import time
 import re
+from math import fsum, isfinite
 import frappe
 from frappe.model.document import Document
 from frappe.utils import flt, add_days, cint, getdate
@@ -1356,6 +1357,43 @@ def _warn_unknown_settlement_rows(rpt_id, currency, unknown, residual_usd):
     _log_error_resilient("Amazon Settlement Fee Review", "\n".join(lines))
 
 
+_ROUNDING_LIMIT_USD = 1.00
+_ROUNDING_REMARK = "Rounding adjustment"
+_FX_ROUNDING_REMARK = "Rounding adjustment for exchange rate variations"
+
+
+class _SettlementRoundingError(ValueError):
+    """Stop this report without submitting or automatically clearing a material difference."""
+
+
+def _check_settlement_rounding(context: str, difference: float, existing: float = 0.0) -> None:
+    # Both stages share one USD limit. Ignore floating-point noise, not fractional cents.
+    total = round(existing + abs(difference), 9)
+    if not isfinite(total) or total > _ROUNDING_LIMIT_USD:
+        raise _SettlementRoundingError(
+            f"{context}. Existing absolute rounding USD {existing:.6f}, "
+            f"proposed adjustment USD {difference:+.6f} (credit positive), total USD {total:.6f}. "
+            f"Limit USD {_ROUNDING_LIMIT_USD:.2f}. Review the settlement before retrying."
+        )
+
+
+def _draft_rounding_total(je, rounding_account: str) -> float:
+    # A balanced draft may already contain a large adjustment. Recognize old settings
+    # by the generated remarks and never let opposite rounding entries cancel out.
+    return fsum(
+        abs(flt(row.debit)) + abs(flt(row.credit))
+        for row in je.accounts
+        if row.account == rounding_account or row.user_remark in (_ROUNDING_REMARK, _FX_ROUNDING_REMARK)
+    )
+
+
+def _log_rounding_block(exc: _SettlementRoundingError) -> None:
+    # Release any draft/invoice locks and undo draft edits before persisting the alert.
+    _rollback_for_error()
+    _log_error_resilient("Amazon Settlement Rounding Blocked", str(exc))
+    frappe.db.commit()
+
+
 def build_je(
     repo: "AmazonRepository",
     report: dict,
@@ -1756,18 +1794,19 @@ def build_je(
         # ──────────────────────────────────────────────
         all_lines = non_ar_lines + ar_lines
         # Calculate in base currency (account_amount * exchange_rate)
-        total_debit = sum(flt(line.get('debit_in_account_currency', 0)) * flt(line.get('exchange_rate', 1)) for line in all_lines)
-        total_credit = sum(flt(line.get('credit_in_account_currency', 0)) * flt(line.get('exchange_rate', 1)) for line in all_lines)
-        difference = round(total_debit - total_credit, 2)
-        if abs(difference) > 1.00:
-            #frappe.throw("Large imbalance detected in JE (base currency); manual review needed")
-            print(f"Imbalance: debit={total_debit}, credit={total_credit}, diff={difference}")
+        difference = fsum(
+            (flt(line.get('debit_in_account_currency', 0)) - flt(line.get('credit_in_account_currency', 0)))
+            * flt(line.get('exchange_rate', 1))
+            for line in all_lines
+        )
+        _check_settlement_rounding(f"Report {rpt_id}. Draft creation blocked", difference)
+        difference = round(difference, 2)
         if abs(difference) > 0:
             rounding_account = repo.amz_setting.custom_round_off_account
             rounding_line = {
                 "account": rounding_account,
                 "exchange_rate": 1,
-                "user_remark": "Rounding adjustment",
+                "user_remark": _ROUNDING_REMARK,
             }
             if difference > 0:
                 rounding_line.update({"credit_in_account_currency": abs(difference), "credit": abs(difference)})
@@ -1996,6 +2035,9 @@ def process_settlements(dispatched: bool = False): # CHANGED: Default to 4
             _enqueue_settlement_finalize(je.name, len(je.accounts))
             print(f"[SETT] {rpt_id} ➜ {je.name} (draft inserted; finalize/submit queued)")
            
+        except _SettlementRoundingError as exc:
+            _log_rounding_block(exc)
+            continue
         except Exception:
             # Do not let a failed report leave a partial transaction that Frappe's
             # outer background-job commit could accidentally persist.
@@ -2482,33 +2524,34 @@ def finalize_and_submit_settlement_je(je_name: str):
         if _revalidate_draft_settlement_allocations(je):
             je.save(ignore_permissions=True)
 
-        # Compute base difference after any allocation split/detach and validation.
-        total_debit = sum(flt(row.debit) for row in je.accounts)
-        total_credit = sum(flt(row.credit) for row in je.accounts)
-        difference = total_debit - total_credit
-
-        company_currency = frappe.get_value("Company", je.company, "default_currency")
-        if is_base_currency_only(je, company_currency) and abs(total_debit - total_credit) < 0.01:
-            # Already balanced and base-only; just submit
-            pass  # Proceed to submit
-
-        # NEW: Fetch system float_precision for robust threshold
+        # Use company-currency amounts after ERPNext has revalidated allocations.
+        context = f"Report {je.cheque_no}. Submission blocked for draft {je_name}"
+        rounding_account = frappe.db.get_value("Amazon SP API Settings", "q3opu7c5ac", "custom_round_off_account")
+        difference = fsum(flt(row.debit) - flt(row.credit) for row in je.accounts)
+        existing = _draft_rounding_total(je, rounding_account)
         default_precision = cint(frappe.db.get_default("float_precision")) or 3
         threshold = 10 ** (-(default_precision + 1))  # e.g., 1e-4 for precision=3; safely below rounding unit
 
-        if abs(difference) >= threshold:  # CHANGED: Skip tiny fp errors (was > 1e-9)
-            # Get settings (assume repo.amz_setting is accessible or fetch)
-            settings = frappe.get_doc("Amazon SP API Settings", "q3opu7c5ac")
-            rounding_account = settings.custom_round_off_account
-            
-            # Idempotency: Check for existing rounding line
-            rounding_line = next((row for row in je.accounts if row.account == rounding_account and row.user_remark == "Rounding adjustment for exchange rate variations"), None)
-            
+        adjustment = 0.0 if abs(difference) < threshold else difference
+        _check_settlement_rounding(context, adjustment, existing)
+        if adjustment:
+            # Reuse only a same-side FX row. Overwriting an opposite entry would
+            # erase part of the rounding total and leave the draft out of balance.
+            rounding_line = next(
+                (
+                    row for row in je.accounts
+                    if row.account == rounding_account
+                    and row.user_remark == _FX_ROUNDING_REMARK
+                    and not flt(row.debit_in_account_currency if difference > 0 else row.credit_in_account_currency)
+                ),
+                None,
+            )
+
             if not rounding_line:
                 rounding_line = je.append("accounts", {
                     "account": rounding_account,
                     "exchange_rate": 1,
-                    "user_remark": "Rounding adjustment for exchange rate variations",
+                    "user_remark": _FX_ROUNDING_REMARK,
                 })
             
             # Adjust to balance (use system precision for setting amount)
@@ -2533,6 +2576,7 @@ def finalize_and_submit_settlement_je(je_name: str):
             else:
                 # Save while retaining the transaction/row locks until submit.
                 je.save(ignore_permissions=True)
+                _check_settlement_rounding(context, 0.0, _draft_rounding_total(je, rounding_account))
                 print(f"[SETT] Added/Adjusted rounding for difference {difference} in {je_name}")
         else:
             print(f"[SETT] Skipped negligible difference ({difference:.2e}) below threshold {threshold:.2e} for {je_name}")
@@ -2544,7 +2588,11 @@ def finalize_and_submit_settlement_je(je_name: str):
         frappe.db.commit()
         print(f"[SETT] Submitted JE {je_name}")
 
-    _finalize_and_submit()
+    try:
+        _finalize_and_submit()
+    except _SettlementRoundingError as exc:
+        _log_rounding_block(exc)
+
 
 def _is_retryable_lock_error(exc: Exception) -> bool:
     """Recognize Frappe locks plus MariaDB/MySQL lock-wait/deadlock OperationalErrors."""
