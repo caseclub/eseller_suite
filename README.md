@@ -110,6 +110,29 @@ During a staging upgrade, check the migration log for skipped fixtures even if B
 - Adjust `after_date` in settings to filter reports.
 - Modify warehouse/account mappings in `get_currency_accounts_map()`.
 
+### Amazon tax accounts
+
+New orders and refund credit notes use the same company-specific mapping in `amazon_tax_accounts.py`. Under **2115 – Amazon Sales Tax Payable**, use active USD liability ledgers with these account numbers and names. Enter the number separately from Account Name. ERPNext supplies the company suffix.
+
+| Account number | Account Name | Case Club setup |
+| --- | --- | --- |
+| 2115-01 | Amazon Tax | Existing |
+| 2115-02 | Amazon MarketplaceFacilitatorTax-Principal | Existing |
+| 2115-03 | Amazon GiftWrapTax | Existing |
+| 2115-04 | Amazon ShippingTax | Existing |
+| 2115-05 | Amazon LowValueGoodsTax-Principal | Add |
+| 2115-06 | Amazon LowValueGoodsTax-Shipping | Add |
+| 2115-07 | Amazon MarketplaceFacilitatorTax-Other | Add |
+| 2115-08 | Amazon MarketplaceFacilitatorTax-Shipping | Add |
+| 2115-09 | Amazon MarketplaceFacilitatorVAT-Principal | Add |
+| 2115-10 | Amazon MarketplaceFacilitatorVAT-Shipping | Add |
+
+Keep 5315-20 through 5315-25 for historical records. Create the six new ledgers between import runs, with the updated code active before imports resume. Older workers select accounts by name and can encounter both ledgers. There is no migration, balance transfer or reposting. A new refund uses the liability mapping even if the original sale predates rollout. Historical MFN repair skips differences involving these six new ledgers.
+
+The order importer and credit note worker verify only the accounts a transaction uses. Missing, duplicate, disabled or misconfigured accounts and unrecognized tax or withholding labels defer the affected order or refund. Check **Amazon Tax Account Review** or **Amazon Settlement Refund Blocked** in Error Log. After correcting setup, retry the affected order from Amazon Failed Sync Record or let the settlement retry the refund. The separate MarketplaceFacilitatorRegulatoryFee-Principal credit keeps its existing regulatory fee account.
+
+For regression review on an isolated bench, leave both the old and new ledgers present. Import an order with ShippingTax and MarketplaceFacilitatorTax-Shipping, then refund it. Verify opposite signed amounts in 2115-04 and 2115-08 on each document, unchanged totals and no new 5315-23 posting. Disable 2115-08 on the bench and confirm that this order defers while unrelated orders continue. Repeat with an unfamiliar withholding label and verify no expense account is created.
+
 ### Settlement fee classification
 
 On the first pass, `amazon_process_settlement_report.py` uses `amazon_settlement_fees.py` to assign each row once. Orders, refunds and their retrocharges with an order ID stay in the receivable calculation. This includes shipping chargebacks and refund commissions. Refund retrocharges also participate in late allocation and AFN debit identification.
@@ -127,11 +150,31 @@ On the first pass, `amazon_process_settlement_report.py` uses `amazon_settlement
 
 The processor recognizes specific FBAFees amount types with Base or Base fee descriptions, including removal IDs that resemble customer orders. Legacy fee descriptions retain the customer order ID guard. Fee credits reverse the same expense. For adjustments, reversals and wrong-location fees, the processor checks the other-transaction row against the expected amount type and description. Other defect reasons remain visible for review.
 
-Numbered lookups require the matching account name and an enabled, non-group USD expense account in the settlement company. They never create accounts. Before rollout, check these ledgers and the links in Amazon SP API Settings. To group long-term and monthly storage under 5315-13, point both storage renewal billing and storage fee to that account. No new custom fields are required.
+Numbered settlement fee lookups require the matching account name and an enabled, non-group USD expense account in the settlement company. They never create accounts. Before rollout, check these ledgers and the links in Amazon SP API Settings. To group long-term and monthly storage under 5315-13, point both storage renewal billing and storage fee to that account. No new custom fields are required.
 
 Review **Amazon Settlement Fee Review** in Error Log for missing mappings, unknown activity or a nonzero miscellaneous balance. It summarizes up to 20 groups per report, including rows without order IDs and offsetting unknowns. Only the remaining balance posts to the configured miscellaneous account. The processor does not rebuild existing settlement journals.
 
 For regression review, reconcile a new report against the payout in an isolated bench. Check that both fee formats use the same ledger, reversals reduce expenses, and a fully mapped USD report has no miscellaneous line. Check that a wrong-location charge reaches 5315-31 and that a missing defect account leaves only that charge for review. Repeat the report to verify that late allocation creates no second settlement journal.
+
+### Amazon refund credit notes
+
+For new credit notes, the first settlement pass and late allocation use the same checks. Only merchandise Principal rows determine the returned product amount and quantity. Amazon Tax and MarketplaceFacilitatorTax-Principal post separately to their existing company ledgers (2115-01 and 2115-02 at Case Club). Shipping, VAT, low-value goods tax, commissions and other signed charges stay separate, including offsets without a SKU. Missing tax or VAT ledgers require review. The worker does not create a tax ledger under fees.
+
+The worker uses the quantity on merchandise rows, preferring quantity-refunded over quantity-purchased. If omitted, it can use a full return, an exact unit count at the billed rate, or a partial refund of one billed unit. Ambiguous quantities and unmatched items require review. A partial monetary refund reduces the unit rate. When cents cannot divide evenly across units, two lines share the total (for example, two units at 33.33 and one at 33.34). These financial returns do not move stock.
+
+The maximum difference is **0.01 in the invoice currency** (USD, CAD or MXN) per SKU, charge account, merchandise total and credit note total. The worker checks ERPNext's calculated values before submission and verifies them again before commit. The separate USD 1.00 journal rounding limit cannot override this check.
+
+Check **Amazon Settlement Refund Blocked** in Error Log for the order, invoice, report and reason. Compare Amazon's signed refund rows with the original invoice and account mappings. The affected credit note stays unposted and the refund debit remains available for late allocation. Other orders can continue. A retry reuses the report's submitted credit note. No historical rebuild, migration or new fields are required.
+
+For regression review in an isolated bench, refund a 100.00 item with a −8.00 tax and +8.00 facilitator offset. Confirm one returned unit, −100.00 merchandise, both tax entries and a −100.00 grand total. Repeat with no SKU on the offset, a partial and a multi-item refund, and a separate-fee invoice. Check both signs of 0.01 and 0.02 differences, a balanced total with a missing offset, and a retry with another open credit for the same order.
+
+### Settlement rounding safeguard
+
+The Amazon settlement worker allows up to **USD 1.00 per journal** across draft creation and final submission. It counts existing Round Off debits and credits by absolute value, plus the proposed adjustment in company currency. The limit also applies to balanced drafts awaiting submission. Ordinary Amazon fees and the miscellaneous fee balance are separate from rounding.
+
+If the limit is exceeded, check **Amazon Settlement Rounding Blocked** in Error Log for the report ID, stage, amounts and any draft ID. The worker skips draft creation or rolls back finalization and leaves the existing draft unsubmitted. Reconcile the Amazon payout, refunds, fees and currency conversions before retrying. Scheduled processing may retry the report. Submitted journals remain unchanged.
+
+In an isolated bench, check both signs at $1.00 and $1.01, a balanced draft with a large Round Off entry, and a $0.75 draft adjustment followed by a $0.26 exchange adjustment. Verify blocked cases leave an Error Log record and no submitted settlement.
 
 ## Configuration Tips
 - **Timezones**: Set your system's timezone in ERPNext (System Settings > Time Zone) to match your business (e.g., 'America/New_York').

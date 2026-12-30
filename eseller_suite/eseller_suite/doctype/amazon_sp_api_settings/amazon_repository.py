@@ -9,6 +9,7 @@ import urllib.parse
 import dateutil
 import frappe
 from frappe import _
+from .amazon_tax_accounts import AmazonTaxAccountError, tax_account
 from datetime import datetime
 from eseller_suite.eseller_suite.utils import format_date_time_to_ist
 
@@ -476,8 +477,14 @@ class AmazonRepository:
     def get_finances_instance(self) -> Finances:
         return Finances(**self.instance_params)
 
-    def get_account(self, name) -> str:
-        account_name = frappe.db.get_value("Account", {"account_name": "Amazon {0}".format(name)})
+    def get_account(self, name, *, withheld=False) -> str:
+        account = tax_account(self.amz_setting.company, name, withheld=withheld)
+        if account:
+            return account
+
+        account_name = frappe.db.get_value("Account", {
+            "company": self.amz_setting.company, "account_name": "Amazon {0}".format(name),
+        })
 
         if not account_name:
             new_account = frappe.new_doc("Account")
@@ -629,7 +636,7 @@ class AmazonRepository:
                             summary["withheld_tax_total"] += amount
                             charges_and_fees["tds"].append({
                                 "charge_type": "Actual",
-                                "account_head": self.get_account(tds_type),
+                                "account_head": self.get_account(tds_type, withheld=True),
                                 "tax_amount": amount,
                                 "description": f"{tds_type} for {seller_sku if seller_sku else order_id}",
                                 "currency": ((tds.get("ChargeAmount") or {}).get("CurrencyCode") or "").upper(),
@@ -1267,6 +1274,18 @@ class AmazonRepository:
         force_rebuild=True is used only by explicit recovery: it bypasses the low-churn AFN
         draft rebuild guard so a selected draft is rebuilt from fresh Financial Events.
         """
+        try:
+            return self._create_sales_order(order, force_rebuild)
+        except AmazonTaxAccountError as exc:
+            order_id = order.get("AmazonOrderId")
+            frappe.log_error(
+                title="Amazon Tax Account Review",
+                message=f"Order {order_id} ({self.amz_setting.company}) deferred: {exc}",
+            )
+            self._record_sync_review(order_id, str(exc))
+            return None
+
+    def _create_sales_order(self, order, force_rebuild: bool) -> str | None:
         def create_customer(order) -> str:
             #print(f"---->Create Customer {order}", flush=True)
             """
