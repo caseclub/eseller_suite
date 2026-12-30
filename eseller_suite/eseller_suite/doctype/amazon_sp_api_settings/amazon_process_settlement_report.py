@@ -2013,6 +2013,10 @@ def process_settlements(dispatched: bool = False): # CHANGED: Default to 4
             @_retry_locked()
             def _insert_draft():
                 je.insert(ignore_permissions=True)
+                # Capture only newly imported reports. Never rebuild history on a late pass.
+                from .amazon_afn_settlements import capture_sales
+
+                capture_sales(repo.amz_setting, je, rows)
                 frappe.db.commit()
            
             insert_started = time.monotonic()
@@ -2382,12 +2386,19 @@ def _revalidate_draft_settlement_allocations(je) -> bool:
     if not referenced_names:
         return False
 
-    # Serialize outstanding changes with other accounting transactions touching these invoices.
+    # The initial non-locking read can predate a concurrent advance allocation.
+    # For enrolled sales, use the current balance returned by the locking read.
+    tracked = set(frappe.get_all(
+        "Amazon AFN Settlement", filters={"journal_entry": je.name}, pluck="amazon_order_id",
+    ))
+    live_balances = {}
     for invoice_name in referenced_names:
-        frappe.db.sql(
-            "SELECT name FROM `tabSales Invoice` WHERE name=%s FOR UPDATE",
+        locked = frappe.db.sql(
+            "SELECT outstanding_amount FROM `tabSales Invoice` WHERE name=%s FOR UPDATE",
             (invoice_name,),
         )
+        if locked:
+            live_balances[invoice_name] = locked[0][0]
 
     remaining_by_invoice = {}
     changed = False
@@ -2425,6 +2436,8 @@ def _revalidate_draft_settlement_allocations(je) -> bool:
 
         if invoice_name not in remaining_by_invoice:
             outstanding = flt(inv.outstanding_amount)
+            if not is_return and row.get("amazon_order_id") in tracked:
+                outstanding = flt(live_balances.get(invoice_name))
             remaining_by_invoice[invoice_name] = (
                 abs(outstanding) if is_return and outstanding < 0 else max(outstanding, 0)
             )
@@ -3362,6 +3375,13 @@ def allocate_late_documents_for_settlement(
     sale_prefetch_ids = list(sales_totals.keys())
     open_invoice_by_order = _prefetch_latest_sales_invoice_contexts(sale_prefetch_ids, open_only=True)
     sale_candidate_ids = [oid for oid in sale_prefetch_ids if oid in open_invoice_by_order]
+    if sale_candidate_ids and credit_lines:
+        # Keep exactly one late allocator for each tracked advance. Refund and separate
+        # fee paths below remain independent, as do legacy and MFN sales.
+        from .amazon_afn_settlements import managed_sales
+
+        managed = managed_sales(repo.amz_setting, je_name, set(sale_candidate_ids) & credit_lines.keys())
+        sale_candidate_ids = [oid for oid in sale_candidate_ids if oid not in managed]
     _prefetch_sales_order_contexts(sale_candidate_ids)
 
     refund_candidate_ids = [order_id for order_id, amount in refund_totals.items() if amount >= 0.01]
