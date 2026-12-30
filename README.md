@@ -96,19 +96,22 @@ On the first pass, `amazon_process_settlement_report.py` uses `amazon_settlement
 
 | Report detail | Posting |
 | --- | --- |
-| Storage, inbound placement, removal return and disposal | Existing Amazon SP API Settings links for each fee |
+| Monthly storage, inbound placement, removal return, disposal and liquidation | Existing Amazon SP API Settings links for each fee |
 | Non-apparel and non-shoe customer returns processing by ASIN and period | 5315-29 Amazon Return Rate Adjustment |
 | Subscription Fee | 5315-30 Amazon Subscription Fee |
+| Inbound Defect Fee for shipments delivered to the wrong location | 5315-31 Amazon Inbound Defect Fee |
+| Inbound Transportation Fee, including adjustments and reversals | Configured inbound transportation account |
+| FBA Long Term Storage Fee (Base or Base fee) | Configured storage renewal billing account, shared with StorageRenewalBilling |
 | COMPENSATED_CLAWBACK | Configured compensated clawback account, with 5315-17 Amazon Compensated-Clawback as fallback |
 | Other inventory reimbursements and their reversals | Configured reimbursement account |
 
-The processor recognizes specific FBAFees amount types with Base or Base fee descriptions, including removal IDs that resemble customer orders. Legacy fee descriptions retain the customer order ID guard. Fee credits reverse the same expense. Inbound transportation, storage renewal and liquidation retain their existing settings links.
+The processor recognizes specific FBAFees amount types with Base or Base fee descriptions, including removal IDs that resemble customer orders. Legacy fee descriptions retain the customer order ID guard. Fee credits reverse the same expense. For adjustments, reversals and wrong-location fees, the processor checks the other-transaction row against the expected amount type and description. Other defect reasons remain visible for review.
 
-Numbered lookups require the matching account name and an enabled, non-group USD expense account in the settlement company. They never create accounts. Check the existing account links and these ledgers before rollout. No new custom fields are required.
+Numbered lookups require the matching account name and an enabled, non-group USD expense account in the settlement company. They never create accounts. Before rollout, check these ledgers and the links in Amazon SP API Settings. To group long-term and monthly storage under 5315-13, point both storage renewal billing and storage fee to that account. No new custom fields are required.
 
 Review **Amazon Settlement Fee Review** in Error Log for missing mappings, unknown activity or a nonzero miscellaneous balance. It summarizes up to 20 groups per report, including rows without order IDs and offsetting unknowns. Only the remaining balance posts to the configured miscellaneous account. The processor does not rebuild existing settlement journals.
 
-For regression review, reconcile a new report against the payout in an isolated bench. Check that both fee formats use the same ledger, reversals reduce expenses, and a fully mapped USD report has no miscellaneous line. Repeat the report to verify that late allocation creates no second settlement journal.
+For regression review, reconcile a new report against the payout in an isolated bench. Check that both fee formats use the same ledger, reversals reduce expenses, and a fully mapped USD report has no miscellaneous line. Check that a wrong-location charge reaches 5315-31 and that a missing defect account leaves only that charge for review. Repeat the report to verify that late allocation creates no second settlement journal.
 
 ## Configuration Tips
 - **Timezones**: Set your system's timezone in ERPNext (System Settings > Time Zone) to match your business (e.g., 'America/New_York').

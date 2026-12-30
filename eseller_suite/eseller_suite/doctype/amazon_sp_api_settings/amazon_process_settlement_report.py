@@ -1314,6 +1314,7 @@ def _settlement_fee_accounts(settings):
     by_number = {
         "5315-29": ("RETURN RATE ADJUSTMENT", "Amazon Return Rate Adjustment"),
         "5315-30": ("SUBSCRIPTION FEE", "Amazon Subscription Fee"),
+        "5315-31": ("INBOUND DEFECT FEE", "Amazon Inbound Defect Fee"),
     }
     if not accounts["COMPENSATED_CLAWBACK"]:
         by_number["5315-17"] = ("COMPENSATED_CLAWBACK", "Amazon Compensated-Clawback")
