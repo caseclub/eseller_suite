@@ -1083,6 +1083,30 @@ def get_account(settings, name: str) -> str:
     return account_name
 
 
+def _refund_shipping_account(si):
+    """Reverse shipping on the company ledger without creating an account by label."""
+    accounts = frappe.get_all(
+        "Account",
+        filters={"company": si.company, "account_number": "5315-01"},
+        fields=["name", "account_name", "root_type", "account_currency", "disabled", "is_group"],
+    )
+    if len(accounts) != 1:
+        raise RefundReview(f"{si.company}: expected one 5315-01 Amazon ShippingCharge account, found {len(accounts)}")
+    account = accounts[0]
+    if (
+        account.disabled or account.is_group or account.root_type != "Expense"
+        or account.account_currency != "USD" or (account.account_name or "").strip().upper() != "AMAZON SHIPPINGCHARGE"
+    ):
+        raise RefundReview(f"{si.company}: expected 5315-01 Amazon ShippingCharge to be an active USD expense ledger")
+
+    # The order importer writes "ShippingCharge for <SKU or order ID>".
+    for row in si.taxes:
+        label = (row.description or "").strip().upper().partition(" FOR ")[0]
+        if label in ("SHIPPINGCHARGE", "SHIPPING") and row.account_head != account.name:
+            raise RefundReview(f"{si.name}: shipping posted to {row.account_head}, expected {account.name}")
+    return account.name
+
+
 def create_credit_note_for_refund(
     settings, si_name: str, refund_amount: float, post_dt: str, order_id: str,
     marketplace_name: str, merchant_order_id: str, order_rows: list[dict],
@@ -1175,12 +1199,12 @@ def create_credit_note_for_refund(
 
         expected_charges = defaultdict(Decimal)
         for desc, amount in charges.items():
-            account = get_account(settings, desc)
+            account = _refund_shipping_account(si) if desc == "SHIPPINGCHARGE" else get_account(settings, desc)
             expected_charges[account] += amount
             cn.append("taxes", {
                 "charge_type": "Actual",
                 "account_head": account,
-                "description": desc.title(),
+                "description": "ShippingCharge" if desc == "SHIPPINGCHARGE" else desc.title(),
                 "included_in_print_rate": 0,
                 "rate": 0,
                 "tax_amount": float(amount),
