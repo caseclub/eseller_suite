@@ -35,7 +35,7 @@ def _label(row, field):
     return " ".join((row.get(field) or "").split()).upper()
 
 
-def _fee_key(transaction, kind, description, linked):
+def _fee_key(transaction, kind, description, linked, currency):
     # An order-shaped removal ID is valid here. Never apply the generic "Base fee"
     # label alone, or map taxes and promotions by their parent amount-type.
     if transaction == "fbafees" and description in {"BASE", "BASE FEE"}:
@@ -44,6 +44,14 @@ def _fee_key(transaction, kind, description, linked):
         return _FBA_BASE_FEES.get(kind)
     if linked:
         return None
+    if transaction == "liquidations" and kind == "ITEMPRICE" and description == "PRINCIPAL":
+        return "LIQUIDATION PROCEEDS"
+    if (
+        transaction == "fbafees" and currency == "CAD"
+        and kind == "FBA INVENTORY STORAGE FEE"
+        and description == "TAX ON FEE - GENERAL SALES AND USE TAX"
+    ):
+        return "STORAGE FEE"
     if transaction == "other-transaction":
         if kind == "OTHER-TRANSACTION" and description in {
             "INBOUND TRANSPORTATION FEE - ADJUSTMENT",
@@ -61,7 +69,7 @@ def _fee_key(transaction, kind, description, linked):
         ):
             return "SUBSCRIPTION FEE"
     # These posting keys require the specific report fields checked above.
-    if description in {"SUBSCRIPTION FEE", "RETURN RATE ADJUSTMENT", "INBOUND DEFECT FEE"}:
+    if description in {"SUBSCRIPTION FEE", "RETURN RATE ADJUSTMENT", "INBOUND DEFECT FEE", "LIQUIDATION PROCEEDS"}:
         return None
     return description
 
@@ -71,6 +79,7 @@ def classify_fees(rows, transfer_row, accounts):
     fees = defaultdict(float)
     reimbursements = 0.0
     unknown = {}
+    currency = _label(transfer_row or {}, "currency")
     for row in rows:
         if row is transfer_row:
             continue
@@ -100,7 +109,10 @@ def classify_fees(rows, transfer_row, accounts):
             reimbursements += amount
             continue
         else:
-            key = _fee_key(transaction, kind, desc, linked)
+            # V2 usually supplies currency only on the payout row.
+            row_currency = _label(row, "currency")
+            effective_currency = currency if row_currency in ("", currency) else ""
+            key = _fee_key(transaction, kind, desc, linked, effective_currency)
             if key and accounts.get(key):
                 fees[key] -= amount
                 continue
