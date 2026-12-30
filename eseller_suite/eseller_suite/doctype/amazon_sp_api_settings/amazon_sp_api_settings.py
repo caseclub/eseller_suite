@@ -9,6 +9,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import add_days, cint, getdate, now_datetime, today, get_date_str
 import pytz
+from .amazon_tax_accounts import AmazonTaxAccountError
 
 
 class AmazonSPAPISettings(Document):
@@ -452,7 +453,14 @@ def _mfn_source_so_matches_current_finances(repo, so_doc) -> tuple[bool, str]:
     if (order.get("OrderStatus") or "") not in MFN_ACCOUNTING_FINAL_STATUSES:
         return False, f"current Amazon order status is {order.get('OrderStatus')!r}"
 
-    charges = repo.get_charges_and_fees(order_id)
+    try:
+        charges = repo.get_charges_and_fees(order_id)
+    except AmazonTaxAccountError as exc:
+        frappe.log_error(
+            title="Amazon Tax Account Review",
+            message=f"MFN invoice validation deferred for {so_doc.name} ({order_id}): {exc}",
+        )
+        return False, str(exc)
     gate_items = [{"amount": float(item.amount or 0)} for item in so_doc.items]
     ready, reason = repo._mfn_financial_events_ready(order, gate_items, charges)
     if not ready:

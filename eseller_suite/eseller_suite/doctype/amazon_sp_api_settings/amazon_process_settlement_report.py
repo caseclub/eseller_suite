@@ -16,6 +16,7 @@ from frappe.utils import flt, add_days, cint, getdate
 from erpnext.accounts.party import get_party_account
 from erpnext.accounts.utils import reconcile_against_document
 from .amazon_repository import _sp_get, AmazonRepository
+from .amazon_tax_accounts import NEW_TAX_NUMBERS, AmazonTaxAccountError, tax_account
 from .amazon_refunds import (
     RefundReview, check_amount, check_credit_note, number, refund_components, refund_lines,
 )
@@ -1052,6 +1053,10 @@ def get_all_submitted_credit_notes_for_order(order_id: str) -> list[str]:
 # Helper: Look up account or create a new one
 # ──────────────────────────────────────────
 def get_account(settings, name: str) -> str:
+    account = tax_account(settings.company, name)
+    if account:
+        return account
+
     # Cached per job: the same handful of charge descriptions repeat across every Credit
     # Note in a settlement and tabAccount.account_name is not indexed.
     cache = frappe.local.amazon_fee_account_cache = getattr(
@@ -1065,8 +1070,6 @@ def get_account(settings, name: str) -> str:
         "company": settings.company, "account_name": f"Amazon {name}",
         "disabled": 0, "is_group": 0,
     })
-    if not account_name and ("TAX" in name or "VAT" in name):
-        raise RefundReview(f"No active Amazon {name} ledger for {settings.company}")
     if not account_name:
         new_account = frappe.new_doc("Account")
         new_account.account_name = f"Amazon {name}"
@@ -1241,7 +1244,7 @@ def create_credit_note_for_refund(
         frappe.db.commit()
         print(f"[SETT] Created linked Credit Note {cn.name} for refund on {si_name} (order {order_id})")
         return cn.name
-    except RefundReview as exc:
+    except (RefundReview, AmazonTaxAccountError) as exc:
         _rollback_for_error()
         _log_error_resilient(
             "Amazon Settlement Refund Blocked",
@@ -1274,7 +1277,7 @@ def _settlement_fee_accounts(settings):
         "DISPOSALCOMPLETE": settings.custom_amazon_disposal_service_fee_account,
         "LIQUIDATIONSBROKERAGEFEE": settings.custom_amazon_liquidation_brokerage_fee_account,
     }
-    # Do not use get_account(): it can create an account or match another company.
+    # Do not use get_account(): ordinary non-tax lookups can create an account.
     by_number = {
         "5315-29": ("RETURN RATE ADJUSTMENT", "Amazon Return Rate Adjustment"),
         "5315-30": ("SUBSCRIPTION FEE", "Amazon Subscription Fee"),
@@ -3033,7 +3036,11 @@ def _post_exact_mfn_financial_event_repair(
         )
         return False
 
-    charges = repo.get_charges_and_fees(order_id)
+    try:
+        charges = repo.get_charges_and_fees(order_id)
+    except AmazonTaxAccountError as exc:
+        _log_error_resilient("Amazon Tax Account Review", f"MFN repair skipped for {si_name} ({order_id}): {exc}")
+        return False
     summary = charges.get("financial_event_summary") or {}
     if int(summary.get("shipment_item_count") or 0) <= 0 or int(summary.get("principal_count") or 0) <= 0:
         _mark_mfn_manual_review(order_id, si_name, "Financial Events still lack shipment/principal data after retry horizon")
@@ -3095,6 +3102,18 @@ def _post_exact_mfn_financial_event_repair(
         delta = round(expected - actual_signed.get(account, 0.0), 2)
         if abs(delta) >= 0.01:
             missing_signed[account] = delta
+
+    # A change from an old expense account to a new withholding ledger is
+    # never evidence of a missing charge on an already posted invoice.
+    if any(
+        frappe.get_cached_value("Account", account, "account_number") in NEW_TAX_NUMBERS
+        for account in missing_signed
+    ):
+        _log_error_resilient(
+            "Amazon Tax Account Review",
+            f"MFN repair skipped for {si_name} ({order_id}): review existing marketplace tax postings.",
+        )
+        return False
 
     if not missing_signed:
         _mark_mfn_manual_review(

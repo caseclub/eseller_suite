@@ -90,6 +90,29 @@ These changes make the app more reliable for production use, especially for sell
 - Adjust `after_date` in settings to filter reports.
 - Modify warehouse/account mappings in `get_currency_accounts_map()`.
 
+### Amazon tax accounts
+
+New orders and refund credit notes use the same company-specific mapping in `amazon_tax_accounts.py`. Under **2115 – Amazon Sales Tax Payable**, use active USD liability ledgers with these account numbers and names. Enter the number separately from Account Name. ERPNext supplies the company suffix.
+
+| Account number | Account Name | Case Club setup |
+| --- | --- | --- |
+| 2115-01 | Amazon Tax | Existing |
+| 2115-02 | Amazon MarketplaceFacilitatorTax-Principal | Existing |
+| 2115-03 | Amazon GiftWrapTax | Existing |
+| 2115-04 | Amazon ShippingTax | Existing |
+| 2115-05 | Amazon LowValueGoodsTax-Principal | Add |
+| 2115-06 | Amazon LowValueGoodsTax-Shipping | Add |
+| 2115-07 | Amazon MarketplaceFacilitatorTax-Other | Add |
+| 2115-08 | Amazon MarketplaceFacilitatorTax-Shipping | Add |
+| 2115-09 | Amazon MarketplaceFacilitatorVAT-Principal | Add |
+| 2115-10 | Amazon MarketplaceFacilitatorVAT-Shipping | Add |
+
+Keep 5315-20 through 5315-25 for historical records. Create the six new ledgers between import runs, with the updated code active before imports resume. Older workers select accounts by name and can encounter both ledgers. There is no migration, balance transfer or reposting. A new refund uses the liability mapping even if the original sale predates rollout. Historical MFN repair skips differences involving these six new ledgers.
+
+The order importer and credit note worker verify only the accounts a transaction uses. Missing, duplicate, disabled or misconfigured accounts and unrecognized tax or withholding labels defer the affected order or refund. Check **Amazon Tax Account Review** or **Amazon Settlement Refund Blocked** in Error Log. After correcting setup, retry the affected order from Amazon Failed Sync Record or let the settlement retry the refund. The separate MarketplaceFacilitatorRegulatoryFee-Principal credit keeps its existing regulatory fee account.
+
+For regression review on an isolated bench, leave both the old and new ledgers present. Import an order with ShippingTax and MarketplaceFacilitatorTax-Shipping, then refund it. Verify opposite signed amounts in 2115-04 and 2115-08 on each document, unchanged totals and no new 5315-23 posting. Disable 2115-08 on the bench and confirm that this order defers while unrelated orders continue. Repeat with an unfamiliar withholding label and verify no expense account is created.
+
 ### Settlement fee classification
 
 On the first pass, `amazon_process_settlement_report.py` uses `amazon_settlement_fees.py` to assign each row once. Orders, refunds and their retrocharges with an order ID stay in the receivable calculation. This includes shipping chargebacks and refund commissions. Refund retrocharges also participate in late allocation and AFN debit identification.
@@ -107,7 +130,7 @@ On the first pass, `amazon_process_settlement_report.py` uses `amazon_settlement
 
 The processor recognizes specific FBAFees amount types with Base or Base fee descriptions, including removal IDs that resemble customer orders. Legacy fee descriptions retain the customer order ID guard. Fee credits reverse the same expense. For adjustments, reversals and wrong-location fees, the processor checks the other-transaction row against the expected amount type and description. Other defect reasons remain visible for review.
 
-Numbered lookups require the matching account name and an enabled, non-group USD expense account in the settlement company. They never create accounts. Before rollout, check these ledgers and the links in Amazon SP API Settings. To group long-term and monthly storage under 5315-13, point both storage renewal billing and storage fee to that account. No new custom fields are required.
+Numbered settlement fee lookups require the matching account name and an enabled, non-group USD expense account in the settlement company. They never create accounts. Before rollout, check these ledgers and the links in Amazon SP API Settings. To group long-term and monthly storage under 5315-13, point both storage renewal billing and storage fee to that account. No new custom fields are required.
 
 Review **Amazon Settlement Fee Review** in Error Log for missing mappings, unknown activity or a nonzero miscellaneous balance. It summarizes up to 20 groups per report, including rows without order IDs and offsetting unknowns. Only the remaining balance posts to the configured miscellaneous account. The processor does not rebuild existing settlement journals.
 

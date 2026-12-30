@@ -3,6 +3,8 @@
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 
+from .amazon_tax_accounts import refund_charge_label
+
 CENT = Decimal("0.01")
 
 
@@ -42,8 +44,7 @@ def refund_components(rows):
             products[sku].append(row)
             continue
 
-        # Some exports put the named tax in amount-type instead of description.
-        label = kind if "TAX-" in kind or "VAT-" in kind else desc or kind
+        label = refund_charge_label(kind, desc)
         if not label or label == "PRINCIPAL":
             raise RefundReview(f"Ambiguous refund component {kind!r} / {desc!r}")
         charges[label] += amount
