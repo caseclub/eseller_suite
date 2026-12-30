@@ -96,7 +96,15 @@ The importer checks new Amazon-fulfilled (AFN) Sales Orders before submission. I
 
 [The importer](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_repository.py) uses [the AFN checks](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_afn_finance.py) to compare each active SKU's order quantity and principal with all pages of shipment events. Currency must agree. Merchandise per SKU and total buyer charges after promotions must each reconcile within 0.01 in the order currency. Verified zero-value replacements can have no shipments. For a paid shipment without any item fee, allow 48 hours from Amazon's last order update before accepting a possible fee-free sale. Amazon can still post later fees.
 
-A partial result leaves an item-only draft with no partial charges. Pending orders cannot submit. Hourly and daily imports recheck up to 25 eligible drafts per run after six hours without modification, even when Amazon's order status is unchanged. After 14 days the importer records an Amazon Failed Sync Record and stops automatic retries. Compare the Orders API, shipment events and draft before explicitly retrying a reviewed order with `AmazonRepository.create_sales_order(order, force_rebuild=True)`. This still runs the financial checks. New draft invoices must match the submitted order. Separate Fee JE orders retain their existing snapshot and journal validation.
+A partial result leaves an item-only draft with no partial charges. Pending orders cannot submit. The scheduled importer revisits up to 25 eligible AFN drafts per retry batch even when Amazon's order status is unchanged. The same timing applies if an order search rediscovers the draft. Draft age starts at ERPNext creation. Saving the draft or recording a failed retry resets the wait without extending the deadline.
+
+- Before day 14, wait at least six hours since the last modification.
+- From day 14 until day 45, wait at least 24 hours to allow for late shipment events.
+- At 45 days, stop automatic retries and flag the draft in Amazon Failed Sync Record. Previously reviewed drafts stay in review.
+
+On an isolated bench, verify that a 15-day-old marked draft waits through hour 23, retries at hour 24 and can submit when the final shipment arrives on day 31. Leave a second draft incomplete and verify one review at day 45 with no further automatic requests. This window applies only to marked drafts. It does not expand order discovery or limit settlement matching.
+
+Compare the Orders API, shipment events and draft before explicitly retrying a reviewed order with `AmazonRepository.create_sales_order(order, force_rebuild=True)`. This still runs the financial checks. New draft invoices must match the submitted order. Separate Fee JE orders retain their existing snapshot and journal validation.
 
 #### Payments spanning multiple settlements
 

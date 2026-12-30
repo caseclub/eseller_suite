@@ -1630,10 +1630,12 @@ class AmazonRepository:
                     or check["settings"] != self.amz_setting.name):
                 return None
             if not force_rebuild:
-                if get_datetime(existing_creation) < add_to_date(now_datetime(), days=-afn_finance.REVIEW_DAYS):
-                    self._review_afn_draft(so)
+                if so.custom_amazon_fee_status != afn_finance.queue_status(self.amz_setting):
                     return None
-                if get_datetime(existing_modified) > add_to_date(now_datetime(), hours=-afn_finance.RETRY_HOURS):
+                action = afn_finance.retry_action(get_datetime(so.creation), get_datetime(so.modified), now_datetime())
+                if action == "review":
+                    self._review_afn_draft(so)
+                if action != "retry":
                     return None
         if guarded and not all(so.meta.has_field(f) for f in afn_finance.REQUIRED_FIELDS):
             self._record_sync_review(order_id, "Check the existing Amazon AFN fee fields on Sales Order")
@@ -2104,12 +2106,23 @@ class AmazonRepository:
         meta = frappe.get_meta("Sales Order")
         if not all(meta.has_field(f) for f in afn_finance.REQUIRED_FIELDS):
             return []
-        drafts = frappe.get_all(
-            "Sales Order",
-            filters={"docstatus": 0, "company": settings.company, "fulfillment_channel": "AFN",
-                     "custom_amazon_fee_status": afn_finance.queue_status(settings),
-                     "modified": ["<=", add_to_date(now_datetime(), hours=-afn_finance.RETRY_HOURS)]},
-            fields=["name", "amazon_order_id", "modified"], order_by="modified asc", limit_page_length=afn_finance.BATCH_SIZE,
+        # Apply both retry intervals before the batch limit. Waiting daily drafts
+        # must not consume the slots for newer orders. Review is due regardless of edits.
+        drafts = frappe.db.sql(
+            """
+            SELECT name, amazon_order_id, modified
+            FROM `tabSales Order`
+            WHERE docstatus = 0 AND company = %(company)s AND fulfillment_channel = 'AFN'
+              AND custom_amazon_fee_status = %(status)s
+              AND (creation <= %(review)s
+                   OR (creation > %(daily)s AND modified <= %(short_wait)s)
+                   OR (creation <= %(daily)s AND modified <= %(long_wait)s))
+            ORDER BY modified, name
+            LIMIT %(batch_size)s
+            """,
+            dict(afn_finance.retry_cutoffs(now_datetime()), company=settings.company,
+                 status=afn_finance.queue_status(settings), batch_size=afn_finance.BATCH_SIZE),
+            as_dict=True,
         )
         submitted = []
         for row in drafts:
@@ -2117,12 +2130,15 @@ class AmazonRepository:
             try:
                 so = frappe.get_doc("Sales Order", row.name)
                 check = afn_finance.marker(so)
-                if (so.docstatus or not check or check["settings"] != settings.name
+                if (so.docstatus or so.fulfillment_channel != "AFN" or so.amazon_order_id != row.amazon_order_id
+                        or not check or check["settings"] != settings.name
                         or so.custom_amazon_fee_status != afn_finance.queue_status(settings)
                         or check["order"] != row.amazon_order_id or so.company != settings.company):
                     continue
-                if get_datetime(so.creation) < add_to_date(now_datetime(), days=-afn_finance.REVIEW_DAYS):
+                action = afn_finance.retry_action(get_datetime(so.creation), get_datetime(so.modified), now_datetime())
+                if action == "review":
                     self._review_afn_draft(so)
+                if action != "retry":
                     continue
                 eligible = True
                 # A retry must never fall through to a different or replacement document.
