@@ -113,6 +113,18 @@ Review **Amazon Settlement Fee Review** in Error Log for missing mappings, unkno
 
 For regression review, reconcile a new report against the payout in an isolated bench. Check that both fee formats use the same ledger, reversals reduce expenses, and a fully mapped USD report has no miscellaneous line. Check that a wrong-location charge reaches 5315-31 and that a missing defect account leaves only that charge for review. Repeat the report to verify that late allocation creates no second settlement journal.
 
+### Amazon refund credit notes
+
+For new credit notes, the first settlement pass and late allocation use the same checks. Only merchandise Principal rows determine the returned product amount and quantity. Amazon Tax and MarketplaceFacilitatorTax-Principal post separately to their existing company ledgers (2115-01 and 2115-02 at Case Club). Shipping, VAT, low-value goods tax, commissions and other signed charges stay separate, including offsets without a SKU. Missing tax or VAT ledgers require review. The worker does not create a tax ledger under fees.
+
+The worker uses the quantity on merchandise rows, preferring quantity-refunded over quantity-purchased. If omitted, it can use a full return, an exact unit count at the billed rate, or a partial refund of one billed unit. Ambiguous quantities and unmatched items require review. A partial monetary refund reduces the unit rate. When cents cannot divide evenly across units, two lines share the total (for example, two units at 33.33 and one at 33.34). These financial returns do not move stock.
+
+The maximum difference is **0.01 in the invoice currency** (USD, CAD or MXN) per SKU, charge account, merchandise total and credit note total. The worker checks ERPNext's calculated values before submission and verifies them again before commit. The separate USD 1.00 journal rounding limit cannot override this check.
+
+Check **Amazon Settlement Refund Blocked** in Error Log for the order, invoice, report and reason. Compare Amazon's signed refund rows with the original invoice and account mappings. The affected credit note stays unposted and the refund debit remains available for late allocation. Other orders can continue. A retry reuses the report's submitted credit note. No historical rebuild, migration or new fields are required.
+
+For regression review in an isolated bench, refund a 100.00 item with a −8.00 tax and +8.00 facilitator offset. Confirm one returned unit, −100.00 merchandise, both tax entries and a −100.00 grand total. Repeat with no SKU on the offset, a partial and a multi-item refund, and a separate-fee invoice. Check both signs of 0.01 and 0.02 differences, a balanced total with a missing offset, and a retry with another open credit for the same order.
+
 ### Settlement rounding safeguard
 
 The Amazon settlement worker allows up to **USD 1.00 per journal** across draft creation and final submission. It counts existing Round Off debits and credits by absolute value, plus the proposed adjustment in company currency. The limit also applies to balanced drafts awaiting submission. Ordinary Amazon fees and the miscellaneous fee balance are separate from rounding.
