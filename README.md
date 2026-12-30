@@ -90,6 +90,18 @@ These changes make the app more reliable for production use, especially for sell
 - Adjust `after_date` in settings to filter reports.
 - Modify warehouse/account mappings in `get_currency_accounts_map()`.
 
+### Split shipments on Amazon-fulfilled orders
+
+The importer checks new Amazon-fulfilled (AFN) Sales Orders before submission. It writes an `afn_check_v1` marker on first save in the existing Sales Order `custom_amazon_fee_snapshot`. This identifies the Amazon settings and order and records the reason for a hold. The check uses the existing `custom_amazon_fee_status` and `custom_amazon_fee_last_retry` fields. Missing fields require review in Amazon Failed Sync Record. See `amazon_afn_fee_accounting.setup_custom_fields` for their definitions. There is no migration or backfill. Existing unmarked orders keep their previous processing paths.
+
+[The importer](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_repository.py) uses [the AFN checks](eseller_suite/eseller_suite/doctype/amazon_sp_api_settings/amazon_afn_finance.py) to compare each active SKU's order quantity and principal with all pages of shipment events. Currency must agree. Merchandise per SKU and total buyer charges after promotions must each reconcile within 0.01 in the order currency. Verified zero-value replacements can have no shipments. For a paid shipment without any item fee, allow 48 hours from Amazon's last order update before accepting a possible fee-free sale. Amazon can still post later fees.
+
+A partial result leaves an item-only draft with no partial charges. Pending orders cannot submit. Hourly and daily imports recheck up to 25 eligible drafts per run after six hours without modification, even when Amazon's order status is unchanged. After 14 days the importer records an Amazon Failed Sync Record and stops automatic retries. Compare the Orders API, shipment events and draft before explicitly retrying a reviewed order with `AmazonRepository.create_sales_order(order, force_rebuild=True)`. This still runs the financial checks. New draft invoices must match the submitted order. Separate Fee JE orders retain their existing snapshot and journal validation.
+
+Settlement processing compares signed FBA per-unit fees (5315-02) and commissions (5315-03) on marked sales with submitted invoice rows and any linked fee journal. The comparison uses invoice currency or the order conversion rate for company-currency journal rows. **Amazon AFN Settlement Fee Review** lists up to 25 examples per report. Check for shipments split across reports and pending invoices before treating differences as missing fees. **Amazon AFN Fee Check Failed** indicates an incomplete comparison. Both alerts are advisory. They never post adjustments, reopen documents or change allocation amounts.
+
+On an isolated bench, import a shipped 20-unit order for USD 6,929 with only ten posted units. Confirm a draft and no invoice. Add the other ten events without a status change and retry with USD 908.40 fulfillment and USD 1,039.40 commission in total. Expect one invoice for USD 4,981.20. Repeat with multiple SKUs, a missing page, a promotion, a replacement, a separate fee journal, a late fee and an unmarked draft. Check that a fee discrepancy logs a review while the settlement amount stays unchanged.
+
 ### Amazon tax accounts
 
 New orders and refund credit notes use the same company-specific mapping in `amazon_tax_accounts.py`. Under **2115 – Amazon Sales Tax Payable**, use active USD liability ledgers with these account numbers and names. Enter the number separately from Account Name. ERPNext supplies the company suffix.

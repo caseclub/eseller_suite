@@ -9,6 +9,7 @@ import urllib.parse
 import dateutil
 import frappe
 from frappe import _
+from . import amazon_afn_finance as afn_finance
 from .amazon_tax_accounts import AmazonTaxAccountError, tax_account
 from datetime import datetime
 from eseller_suite.eseller_suite.utils import format_date_time_to_ist
@@ -496,7 +497,7 @@ class AmazonRepository:
 
         return account_name
 
-    def get_charges_and_fees(self, order_id) -> dict:
+    def get_charges_and_fees(self, order_id, *, check_afn=False) -> dict:
         """
         Return posted Amazon Financial Events for one order.
 
@@ -546,10 +547,8 @@ class AmazonRepository:
             empty["financial_event_summary"]["pagination_complete"] = False  # fetch failed, not "no events"
             return empty
 
-        if not (
-            financial_events_payload
-            and len(financial_events_payload.get("FinancialEvents", {}))
-        ):
+        if not financial_events_payload or not isinstance(financial_events_payload.get("FinancialEvents"), dict):
+            empty["financial_event_summary"]["pagination_complete"] = False
             return empty
 
         charges_and_fees = {
@@ -564,6 +563,7 @@ class AmazonRepository:
         summary = charges_and_fees["financial_event_summary"]
         principal_totals = {}
         principal_qty = {}
+        seen_pages = set()
         promotion_discount = 0.0
 
         while True:
@@ -578,6 +578,8 @@ class AmazonRepository:
                     continue
                 for shipment_item in shipment_event.get("ShipmentItemList", []) or []:
                     summary["shipment_item_count"] += 1
+                    if check_afn:
+                        afn_finance.note_shipment(summary, shipment_item)
                     seller_sku = shipment_item.get("SellerSKU") or ""
                     qty = _to_float(shipment_item.get("QuantityShipped"), 0.0)
                     promotion_list = shipment_item.get("PromotionList", []) or []
@@ -674,13 +676,22 @@ class AmazonRepository:
 
             if not next_token:
                 break
-            financial_events_payload = _list_financial_events(
-                self.amz_setting, order_id, next_token=next_token
-            )
-            if not financial_events_payload:
+            if next_token in seen_pages:
+                summary["pagination_complete"] = False
+                break
+            seen_pages.add(next_token)
+            try:
+                financial_events_payload = _list_financial_events(
+                    self.amz_setting, order_id, next_token=next_token
+                )
+            except RequestException:
+                if not check_afn:
+                    raise
+                financial_events_payload = None
+            if not financial_events_payload or not isinstance(financial_events_payload.get("FinancialEvents"), dict):
                 frappe.logger().warning(
                     f"Amazon Financial Events pagination ended early for {order_id}; "
-                    "keeping MFN accounting unfinalized until a later refresh"
+                    "financial data may be incomplete"
                 )
                 summary["pagination_complete"] = False  # AFN separate-fee path also refuses partial data
                 break
@@ -1143,6 +1154,7 @@ class AmazonRepository:
             return []
 
         final_order_items = []
+        seen_pages = set()
         warehouse = self.amz_setting.warehouse
 
         while True:
@@ -1189,6 +1201,7 @@ class AmazonRepository:
                             "conversion_factor": 1.0,
                             "allow_zero_valuation_rate": 1,
                             "total_order_value": total_order_value,
+                            "_price_currency": (order_item.get("ItemPrice", {}).get("CurrencyCode") or "").upper(),
                             "zero_qty_flag": zero_qty_flag,
                             "actual_qty": actual_qty
                         }
@@ -1197,9 +1210,14 @@ class AmazonRepository:
             if not next_token:
                 break
 
+            if next_token in seen_pages:
+                raise ValueError("Repeated Amazon order item page")
+            seen_pages.add(next_token)
             order_items_payload = _list_order_items(
                 self.amz_setting, order_id, next_token=next_token
             )
+            if not order_items_payload or not order_items_payload.get("OrderItems"):
+                raise ValueError("Incomplete Amazon order item pagination")
 
         return final_order_items
 
@@ -1219,12 +1237,15 @@ class AmazonRepository:
        
         # ── Lightweight dispatcher: enqueue one isolated job per draft ─────
         # This replaces the old long-running batch loop that was hitting the 10800-second RQ worker timeout.
+        fields = ["name", "amazon_order_id"]
+        if frappe.get_meta("Sales Order").has_field("custom_amazon_fee_snapshot"):
+            fields.append("custom_amazon_fee_snapshot")
         drafts = frappe.get_all("Sales Order", filters={
             "docstatus": 0, # Draft
             "amazon_order_id": ["is", "set"],
             "fulfillment_channel": ["!=", "MFN"],
             "creation": ["<", add_days(nowdate(), -age_days)]
-        }, fields=["name", "amazon_order_id"])
+        }, fields=fields)
        
         print(f"Fetched {len(drafts)} draft Sales Orders to reprocess.", flush=True)
         
@@ -1234,6 +1255,9 @@ class AmazonRepository:
 
         enqueued = 0
         for i, d in enumerate(drafts):
+            # The bounded finance queue owns new AFN drafts, including review cases.
+            if afn_finance.marker(d):
+                continue
             job_name = f"Reprocess Amazon Draft {d.amazon_order_id} ({d.name})"
 
             # Prevent duplicate jobs
@@ -1595,7 +1619,29 @@ class AmazonRepository:
         else:
             so = frappe.get_doc('Sales Order', so_id)
         
+        # New AFN documents opt in on first save. Never enroll a pre-existing draft.
+        check = afn_finance.marker(so)
+        if so_id and not check and (so.get("custom_amazon_fee_status") or "").startswith("AFN finance"):
+            self._record_sync_review(order_id, f"AFN finance marker missing on {so_id}")
+            return None
+        guarded = channel_hint == "AFN" and (not so_id or bool(check))
+        if check:
+            if (not guarded or so.company != self.amz_setting.company or check["order"] != order_id
+                    or check["settings"] != self.amz_setting.name):
+                return None
+            if not force_rebuild:
+                if get_datetime(existing_creation) < add_to_date(now_datetime(), days=-afn_finance.REVIEW_DAYS):
+                    self._review_afn_draft(so)
+                    return None
+                if get_datetime(existing_modified) > add_to_date(now_datetime(), hours=-afn_finance.RETRY_HOURS):
+                    return None
+        if guarded and not all(so.meta.has_field(f) for f in afn_finance.REQUIRED_FIELDS):
+            self._record_sync_review(order_id, "Check the existing Amazon AFN fee fields on Sales Order")
+            return None
         new_items = self.get_order_items(order_id)
+        if guarded and not new_items:
+            self._record_sync_review(order_id, "AFN order items unavailable, retry import before submission")
+            return None
 
         customer_name = create_customer(order)
         # Only AFN should go through create_address(); MFN is handled in create_customer()
@@ -1645,7 +1691,7 @@ class AmazonRepository:
         #    so.payment_terms_template = self.amz_setting.custom_mfn_payment_terms_template
 
         # Guard: Before updating the SO compare the Amazon payload with the existing sales order to determine if a SO rebuild is required
-        if so_id and not so_docstatus:  # Only for existing draft SOs
+        if so_id and not so_docstatus and not guarded:  # Guarded retries always refresh once.
             # Early fetch of items and finances (as before)
             new_items = self.get_order_items(order_id)
             taxes_and_charges = self.amz_setting.taxes_charges
@@ -1719,7 +1765,7 @@ class AmazonRepository:
 
             total_order_value += item.get('total_order_value', 0)
             item["warehouse"] = warehouse
-            so.append("items", item)
+            so.append("items", {k: v for k, v in item.items() if k != "_price_currency"})
 
         if len(zero_qty_items) > 0:
             so.cancelled_items = []
@@ -1756,8 +1802,18 @@ class AmazonRepository:
             if total_value:
                 row.total_order_value = total_value
 
+        hold = ""
         if taxes_and_charges:
-            charges_and_fees = self.get_charges_and_fees(order_id)
+            charges_and_fees = self.get_charges_and_fees(order_id, check_afn=guarded)
+        if guarded:
+            so.discount_amount = 0
+            hold = afn_finance.hold_reason(order, items, charges_and_fees, _amazon_last_update_age_hours(order))
+            if hold:
+                print(f"[AMZ-AFN] Keeping {order_id} draft: {hold}", flush=True)
+
+        # A waiting draft retains order item prices. Partial fees cannot trigger a negative
+        # invoice or freeze an incomplete Separate Fee JE snapshot.
+        if taxes_and_charges and not hold:
             if channel == "MFN":
                 mfn_finance_ready, mfn_finance_reason = self._mfn_financial_events_ready(
                     order, items, charges_and_fees
@@ -1781,7 +1837,9 @@ class AmazonRepository:
                     flush=True,
                 )
             
-            if charges_and_fees.get("principal_amounts"):
+            # Guarded items already reconcile to posted principal. Keep the original rates
+            # rather than rounding an average across different lines with the same SKU.
+            if not guarded and charges_and_fees.get("principal_amounts"):
                 principal_amounts = charges_and_fees.get("principal_amounts")
                 for item_row in so.items:
                     if item_row.item_name and principal_amounts.get(item_row.item_name):
@@ -1872,6 +1930,9 @@ class AmazonRepository:
             elif afn_fee_plan.status == "rejected":
                 afn_record_review(order_id, afn_fee_plan.reason)
 
+        if guarded:
+            afn_finance.stamp(so, self.amz_setting, hold)
+
         saved_ok = False  # submit is only attempted on a successfully saved draft
         if so.grand_total>=0:
             frappe.db.savepoint("amz_before_so_save")
@@ -1919,7 +1980,10 @@ class AmazonRepository:
                 and afn_is_validated_separate_fee_state(so)[0]
             )
             accounting_ready = (
-                (channel != "MFN" and (has_taxes or is_replacement_zero or separate_fee_ready))
+                (channel != "MFN" and not hold and (
+                    separate_fee_ready if so.custom_amazon_fee_accounting == FEE_ACCOUNTING_SEPARATE
+                    else (guarded or has_taxes or is_replacement_zero)
+                ))
                 or (channel == "MFN" and mfn_fulfilled and (mfn_finance_ready or is_replacement_zero))
             )
             if saved_ok and order_status_valid and accounting_ready and transfer_exists:
@@ -2022,6 +2086,70 @@ class AmazonRepository:
         if not so.name or not frappe.db.exists("Sales Order", so.name):
             return None
         return so.name
+
+    def _review_afn_draft(self, so):
+        if so.custom_amazon_fee_status != afn_finance.queue_status(self.amz_setting):
+            return
+        reason = afn_finance.marker(so).get("hold") or "submission pending"
+        self._record_sync_review(so.amazon_order_id, f"AFN finance review after {afn_finance.REVIEW_DAYS} days: {so.name}: {reason}")
+        frappe.db.set_value(
+            "Sales Order", {"name": so.name, "docstatus": 0, "modified": so.modified,
+                            "custom_amazon_fee_status": afn_finance.queue_status(self.amz_setting)},
+            "custom_amazon_fee_status", "AFN finance review",
+        )
+
+    def _refresh_afn_drafts(self):
+        """Revisit only opted-in drafts, even if Orders API LastUpdateDate did not advance."""
+        settings = self.amz_setting
+        meta = frappe.get_meta("Sales Order")
+        if not all(meta.has_field(f) for f in afn_finance.REQUIRED_FIELDS):
+            return []
+        drafts = frappe.get_all(
+            "Sales Order",
+            filters={"docstatus": 0, "company": settings.company, "fulfillment_channel": "AFN",
+                     "custom_amazon_fee_status": afn_finance.queue_status(settings),
+                     "modified": ["<=", add_to_date(now_datetime(), hours=-afn_finance.RETRY_HOURS)]},
+            fields=["name", "amazon_order_id", "modified"], order_by="modified asc", limit_page_length=afn_finance.BATCH_SIZE,
+        )
+        submitted = []
+        for row in drafts:
+            eligible = False
+            try:
+                so = frappe.get_doc("Sales Order", row.name)
+                check = afn_finance.marker(so)
+                if (so.docstatus or not check or check["settings"] != settings.name
+                        or so.custom_amazon_fee_status != afn_finance.queue_status(settings)
+                        or check["order"] != row.amazon_order_id or so.company != settings.company):
+                    continue
+                if get_datetime(so.creation) < add_to_date(now_datetime(), days=-afn_finance.REVIEW_DAYS):
+                    self._review_afn_draft(so)
+                    continue
+                eligible = True
+                # A retry must never fall through to a different or replacement document.
+                matches = frappe.get_all("Sales Order", filters={"amazon_order_id": row.amazon_order_id},
+                                         pluck="name", limit_page_length=2)
+                if matches != [so.name]:
+                    self._record_sync_review(row.amazon_order_id, f"AFN finance: ambiguous Sales Order for {so.name}")
+                    continue
+                order = self._fetch_order_by_id(row.amazon_order_id)
+                if (not order or order.get("AmazonOrderId") != row.amazon_order_id
+                        or order.get("FulfillmentChannel") != "AFN"):
+                    continue
+                name = self.create_sales_order(order)
+                if name in self._submitted_this_run:
+                    submitted.append(name)
+            except Exception:
+                frappe.log_error(title=f"Amazon AFN finance refresh {row.name}", message=frappe.get_traceback())
+            finally:
+                # Rotate the queue even on network errors. Never touch a submitted, reviewed,
+                # concurrently edited or legacy order. A normal draft save already moved it.
+                if eligible:
+                    frappe.db.set_value(
+                        "Sales Order", {"name": row.name, "docstatus": 0, "modified": row.modified,
+                                        "custom_amazon_fee_status": afn_finance.queue_status(settings)},
+                        "custom_amazon_fee_last_retry", now_datetime(),
+                    )
+        return submitted
 
     def _refresh_recent_mfn_drafts(
         self,
@@ -2203,6 +2331,12 @@ class AmazonRepository:
             if so_name not in sales_orders:
                 sales_orders.append(so_name)
 
+        if not sync_selected_date_only:
+            try:
+                sales_orders.extend(self._refresh_afn_drafts())
+            except Exception:
+                frappe.log_error(title="Amazon AFN draft retry", message=frappe.get_traceback())
+
         if sales_orders:
             frappe.enqueue(
                 "eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_sp_api_settings.enq_si_submit",
@@ -2268,6 +2402,10 @@ def reprocess_single_draft_order(amz_setting_name: str, sales_order_name: str, a
     try:
         print(f"[{amazon_order_id}] Processing single draft SO {sales_order_name}", flush=True)
 
+        # An older worker may already have enqueued this job. It must never delete a
+        # guarded draft or process it using another Amazon account's credentials.
+        if afn_finance.marker(frappe.get_doc("Sales Order", sales_order_name)):
+            return
         order_payload = _list_orders(ar.amz_setting, amazon_order_ids=amazon_order_id)
         if not order_payload or "Orders" not in order_payload:
             # A degraded/empty response (network failure, 403, throttling) is not evidence

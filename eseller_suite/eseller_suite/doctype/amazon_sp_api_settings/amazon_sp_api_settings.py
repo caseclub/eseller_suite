@@ -668,6 +668,17 @@ def enq_si_submit(sales_orders=None, amz_setting_name: str | None = None):
                 continue
 
             if (source_so.fulfillment_channel or "").upper() == "AFN":
+                from .amazon_afn_finance import marker
+
+                check = marker(source_so)
+                if check:
+                    ok, reason = _draft_si_matches_source_so(si, source_so)
+                    if source_so.docstatus != 1 or check.get("hold") or not ok:
+                        _record_amazon_invoice_failure(
+                            si.name, f"AFN finance review {source_so.name}: {check.get('hold') or reason}"
+                        )
+                        frappe.db.commit()
+                        continue
                 # Separate-fee AFN invoices are gated on their fee JE at every entry point,
                 # including this unscoped scheduled catch-up run.
                 gate_ok, gate_reason, afn_fee_je, afn_fingerprint, afn_marked = _afn_separate_fee_gate(

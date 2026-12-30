@@ -49,6 +49,12 @@ class SalesOrderOverride(SalesOrder):
             self.amazon_order_amount =  0
 
     def on_submit(self):
+        if self.get("fulfillment_channel") == "AFN":
+            from eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_afn_finance import marker
+
+            check = marker(self)
+            if check and check.get("hold"):
+                frappe.throw(f"Amazon financial events pending: {check['hold']}")
         super(SalesOrderOverride, self).on_submit()
         
         # Conditional: Create draft SI only for Amazon orders with amazon_order_id and fulfillment_channel == "AFN"

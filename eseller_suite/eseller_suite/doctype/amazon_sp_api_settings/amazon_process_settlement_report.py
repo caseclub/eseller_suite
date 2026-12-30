@@ -1496,6 +1496,23 @@ def build_je(
             refund_totals[order_id] = refund_total
             total_refund_native += refund_total
 
+    # Advisory only. A single order may span multiple settlement reports.
+    try:
+        from .amazon_afn_finance import settlement_differences
+
+        differences = list(settlement_differences(repo.amz_setting, settlement_ccy, order_groups))
+        if differences:
+            title = f"Amazon AFN Settlement Fee Review {rpt_id}"
+            message = (
+                f"{len(differences)} checks for {rpt_id}. Compare split shipments across reports "
+                "and pending invoices before adjusting anything. Signed amounts, first 25 checks.\n"
+                + "\n".join(sorted(differences)[:25])
+            )
+            if not frappe.db.exists("Error Log", {"method": title, "error": message}):
+                _log_error_resilient(title, message)
+    except Exception:
+        _log_error_resilient(f"Amazon AFN Fee Check Failed {rpt_id}", frappe.get_traceback())
+
     order_net_native = total_sales_native - total_refund_native
     print(f"Sales total (net settlement): {total_sales_native}")
     print(f"Refund total (positive): {total_refund_native}")
