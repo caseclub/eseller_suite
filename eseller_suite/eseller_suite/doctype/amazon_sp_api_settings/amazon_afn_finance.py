@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
 import frappe
@@ -10,9 +11,28 @@ from .amazon_afn_fee_accounting import FEE_ACCOUNTING_SEPARATE, parse_snapshot
 
 REQUIRED_FIELDS = ("custom_amazon_fee_snapshot", "custom_amazon_fee_status", "custom_amazon_fee_last_retry")
 RETRY_HOURS = 6
-REVIEW_DAYS = 14
+DAILY_AFTER_DAYS = 14
+REVIEW_DAYS = 45
 BATCH_SIZE = 25
 CENT = Decimal("0.01")
+
+
+def retry_cutoffs(now):
+    """Draft age controls the cadence. A save or failed attempt resets only the wait."""
+    return {
+        "review": now - timedelta(days=REVIEW_DAYS),
+        "daily": now - timedelta(days=DAILY_AFTER_DAYS),
+        "short_wait": now - timedelta(hours=RETRY_HOURS),
+        "long_wait": now - timedelta(days=1),
+    }
+
+
+def retry_action(creation, modified, now):
+    limits = retry_cutoffs(now)
+    if creation <= limits["review"]:
+        return "review"
+    cutoff = limits["long_wait"] if creation <= limits["daily"] else limits["short_wait"]
+    return "retry" if modified <= cutoff else "wait"
 
 
 def marker(so):
