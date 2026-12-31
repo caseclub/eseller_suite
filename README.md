@@ -90,6 +90,16 @@ These changes make the app more reliable for production use, especially for sell
 - Adjust `after_date` in settings to filter reports.
 - Modify warehouse/account mappings in `get_currency_accounts_map()`.
 
+### Daily settlement retries and recovery
+
+The daily job selects the four newest eligible reports. For a submitted settlement, it revisits open sales, separate fees and refunds. Scheduled workers check elapsed time before each report and between orders during this late allocation. After 30 minutes the worker finishes its current unit of work, commits and queues the remainder on the long queue. The one-hour RQ limit still applies to each job. Discovery, initial journal creation and a single order are not split mid-transaction. Direct console runs stay inline.
+
+The two job IDs `amazon-settlement-sync` and `amazon-settlement-sync-resume` alternate so a running worker cannot suppress its own continuation. The next worker downloads the same report document, checks the submitted journal and report contents for a paused allocation, then resumes in original report order. Later reports retain their place. A failed handoff or a continuation making no progress fails the job. Check the RQ failure and Error Log before retrying. Avoid overlapping manual runs.
+
+For late invoice, credit note and reclassification allocations, the worker takes fresh locks on the journal, target and source row. It caps the amount at the remaining row and open balance. Timestamp and lock conflicts get up to two retries before commit. An interrupted commit may already have posted. Check the submitted Journal Entry references and invoice outstanding amounts before taking action. Leave posted amounts in place. The next daily run can pick up any remaining eligible balance while the report is still selected. If it has aged out, compare the original report with the unapplied row and use Payment Reconciliation only for a verified open amount. The hourly AFN job covers enrolled sales only.
+
+Deploy the updated code to the long workers. This retry change requires no new fields or migration. The existing AFN migration requirements below still apply. On an isolated bench, shorten the work budget and run a submitted report with several late invoices, then a second report. Verify that payments appear once, fees and refunds finish, and the second report runs. Repeat with a competing payment and an interrupted commit. Confirm that an already applied row stays untouched and only a remaining balance can be reconciled.
+
 ### Split shipments on Amazon-fulfilled orders
 
 The importer checks new Amazon-fulfilled (AFN) Sales Orders before submission. It writes an `afn_check_v1` marker on first save in the existing Sales Order `custom_amazon_fee_snapshot`. This identifies the Amazon settings and order and records the reason for a hold. The check uses the existing `custom_amazon_fee_status` and `custom_amazon_fee_last_retry` fields. Missing fields trigger an Error Log alert. The importer also records the failure in Amazon Failed Sync Record. See `amazon_afn_fee_accounting.setup_custom_fields` for their definitions. Existing unmarked orders keep their previous processing paths. There is no historical backfill.

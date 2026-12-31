@@ -11,6 +11,7 @@ import re
 from math import fsum, isfinite
 from decimal import Decimal
 import frappe
+from rq.timeouts import JobTimeoutException
 from frappe.model.document import Document
 from frappe.utils import flt, add_days, cint, getdate
 from erpnext.accounts.party import get_party_account
@@ -28,6 +29,7 @@ from .amazon_afn_fee_accounting import (
     FEE_ACCOUNTING_SEPARATE,
     LINE_KIND_SETTLEMENT_REFUND,
     LINE_KIND_SETTLEMENT_SALE,
+    _live_reclass_debit_remaining,
     allocate_fee_credit_for_order as _allocate_afn_fee_credit_for_order,
     classify_settlement_debit_row as _classify_settlement_debit_row,
     validate_refund_for_marked_invoice as _validate_refund_for_marked_invoice,
@@ -208,6 +210,9 @@ def get_open_sales_invoice(order_id: str) -> str | None:
 SETTLEMENT_SYNC_TIMEOUT_SECONDS = 3600
 SETTLEMENT_PREFETCH_BATCH_SIZE = 500
 SETTLEMENT_SYNC_JOB_ID = "amazon-settlement-sync"
+SETTLEMENT_RESUME_JOB_ID = "amazon-settlement-sync-resume"
+# Leave half the RQ timeout for the current order (including lock waits) and handoff.
+SETTLEMENT_WORK_SECONDS = SETTLEMENT_SYNC_TIMEOUT_SECONDS // 2
 _LEGACY_GROSS_UP_REMARK = "Amazon seller-fee gross-up to customer AR"
 # amazon_order_id indexes are optional. The settlement hot path is designed to
 # remain efficient without schema changes by batching lookups and restricting
@@ -235,10 +240,13 @@ def _dispatch_to_extended_settlement_worker_if_needed(dispatched: bool = False) 
         return False  # Direct/console invocation: run in the current process.
 
     try:
-        from frappe.utils.background_jobs import enqueue
+        from frappe.utils.background_jobs import enqueue, is_job_enqueued
 
+        if is_job_enqueued(SETTLEMENT_RESUME_JOB_ID):
+            print("[SETT] Settlement continuation already queued/running")
+            return True
         job = enqueue(
-            "eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_process_settlement_report.process_settlements",
+            f"{__name__}.process_settlements",
             queue="long",
             timeout=SETTLEMENT_SYNC_TIMEOUT_SECONDS,
             job_id=SETTLEMENT_SYNC_JOB_ID,
@@ -262,6 +270,45 @@ def _dispatch_to_extended_settlement_worker_if_needed(dispatched: bool = False) 
             frappe.get_traceback(),
         )
         return True
+
+
+class _PauseSettlement(Exception):
+    """Reached a safe boundary between orders of a submitted report."""
+
+
+def _late_orders(order_groups, candidates, phase, deadline, resume):
+    # The open-invoice list shrinks on every commit. Position the cursor in the
+    # immutable report instead, keeping the same sales -> fees -> refunds order.
+    eligible = set(candidates)
+    for index, order_id in enumerate(order_groups):
+        if order_id not in eligible or (phase, index) < resume:
+            continue
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _PauseSettlement(phase, index)
+        yield order_id
+
+
+def _report_digest(rows):
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _continue_settlements(reports, slot):
+    """Hand off just report identifiers, dates and cursor. Never queue report contents."""
+    from frappe.utils.background_jobs import enqueue
+
+    fields = ("reportId", "reportDocumentId", "reportDate", "createdTime", "dataEndTime", "_late_resume")
+    remaining = [{k: report[k] for k in fields if k in report} for report in reports]
+    # Frappe deduplicates STARTED jobs too. Alternate slots so the current job
+    # cannot suppress its own successor. Finish the transaction before enqueue.
+    next_slot = SETTLEMENT_SYNC_JOB_ID if slot == SETTLEMENT_RESUME_JOB_ID else SETTLEMENT_RESUME_JOB_ID
+    frappe.db.commit()
+    job = enqueue(
+        f"{__name__}.process_settlements", queue="long", timeout=SETTLEMENT_SYNC_TIMEOUT_SECONDS,
+        job_id=next_slot, deduplicate=True, dispatched=True, pending_reports=remaining, slot=next_slot,
+    )
+    if job is None:
+        raise RuntimeError(f"Settlement handoff blocked for {remaining[0]['reportId']} ({next_slot} busy)")
+    print(f"[SETT] Continuing from {remaining[0]['reportId']} in {next_slot}")
 
 
 def _prefetch_latest_sales_invoice_contexts(
@@ -1278,6 +1325,8 @@ def create_credit_note_for_refund(
         )
         frappe.db.commit()
         return None
+    except JobTimeoutException:
+        raise
     except Exception:
         _rollback_for_error()
         _log_error_resilient(
@@ -1431,6 +1480,8 @@ def build_je(
     report: dict,
     rows: list[dict],
     first_pass: bool,
+    *,
+    deadline=None,
 ) -> "frappe.model.document.Document | None":
     rpt_id = report["reportId"]
     post_dt = ((report.get("reportDate") or report.get("createdTime") or report.get("dataEndTime") or frappe.utils.now()))[:10] # keep YYYY-MM-DD
@@ -1883,7 +1934,10 @@ def build_je(
         print(f"[SETT] Non-first pass for {rpt_id}: Allocating late documents only")
         allocation_started = time.monotonic()
         try:
-            allocate_late_documents_for_settlement(rpt_id, repo, order_groups, settlement_ccy, post_dt)
+            allocate_late_documents_for_settlement(
+                rpt_id, repo, order_groups, settlement_ccy, post_dt,
+                deadline=deadline, resume=tuple(report.get("_late_resume", {}).get("cursor", (0, 0))),
+            )
         finally:
             print(
                 f"[SETT][PERF] {rpt_id} allocate_late_documents_for_settlement: "
@@ -1975,7 +2029,7 @@ def _enqueue_settlement_finalize(je_name: str, account_count: int | None = None)
 """
 frappe.call("eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_process_settlement_report.process_settlements")
 """
-def process_settlements(dispatched: bool = False): # CHANGED: Default to 4
+def process_settlements(dispatched: bool = False, *, pending_reports=None, slot=SETTLEMENT_SYNC_JOB_ID):
     """Pull newest settlement reports and book Journal Entries."""
     if _dispatch_to_extended_settlement_worker_if_needed(dispatched=dispatched):
         return
@@ -1992,20 +2046,35 @@ def process_settlements(dispatched: bool = False): # CHANGED: Default to 4
 
     repo = AmazonRepository("q3opu7c5ac")
     discovery_started = time.monotonic()
-    reports = list_latest_settlement_reports(repo.amz_setting, 4)
+    deadline = job_started + SETTLEMENT_WORK_SECONDS if dispatched else None
+    reports = pending_reports if pending_reports is not None else list_latest_settlement_reports(repo.amz_setting, 4)
     _ensure_db_connection()
     print(
         f"[SETT] pulled {len(reports)} reports "
         f"([PERF] discovery/filter: {time.monotonic() - discovery_started:.3f}s)"
     )
-    for rpt in reports:
+    for index, rpt in enumerate(reports):
+        if deadline is not None and time.monotonic() >= deadline:
+            if pending_reports and not index:
+                raise RuntimeError("Settlement continuation exhausted its budget before loading the report")
+            _continue_settlements(reports[index:], slot)
+            return
         rpt_id = rpt["reportId"]
+        resume = rpt.get("_late_resume")
         submitted_je = frappe.db.get_value(
             "Journal Entry", {"cheque_no": rpt_id, "docstatus": 1}, "name", order_by="creation asc"
         )
         draft_je = frappe.db.get_value(
             "Journal Entry", {"cheque_no": rpt_id, "docstatus": 0}, "name", order_by="creation asc"
         )
+
+        if resume and submitted_je != resume["journal"]:
+            _log_error_resilient(
+                "Amazon Settlement Continuation Blocked",
+                f"Report {rpt_id}: expected submitted journal {resume['journal']}, found {submitted_je}. "
+                "Verify the journal before retrying.",
+            )
+            continue
 
         # Never build a second first-pass JE while an earlier draft for this exact report exists.
         # Re-enqueue the draft instead; finalize_and_submit_settlement_je is itself idempotent.
@@ -2044,7 +2113,9 @@ def process_settlements(dispatched: bool = False): # CHANGED: Default to 4
             #save_settlement_csv(rpt_id, rows) #Save thet settlement reports for debugging
            
             build_started = time.monotonic()
-            je = build_je(repo, rpt, rows, first_pass)
+            if resume and _report_digest(rows) != resume["digest"]:
+                raise ValueError(f"Report {rpt_id} changed during late allocation. Verify before retrying.")
+            je = build_je(repo, rpt, rows, first_pass, deadline=deadline)
             print(
                 f"[SETT][PERF] {rpt_id} build_je: "
                 f"{time.monotonic() - build_started:.3f}s"
@@ -2082,6 +2153,15 @@ def process_settlements(dispatched: bool = False): # CHANGED: Default to 4
             _enqueue_settlement_finalize(je.name, len(je.accounts))
             print(f"[SETT] {rpt_id} ➜ {je.name} (draft inserted; finalize/submit queued)")
            
+        except _PauseSettlement as pause:
+            cursor = pause.args
+            if resume and tuple(resume["cursor"]) == cursor:
+                raise RuntimeError(f"Settlement continuation made no progress on {rpt_id}") from pause
+            rpt["_late_resume"] = {"journal": submitted_je, "cursor": cursor, "digest": _report_digest(rows)}
+            _continue_settlements(reports[index:], slot)
+            return
+        except JobTimeoutException:
+            raise
         except _SettlementRoundingError as exc:
             _log_rounding_block(exc)
             continue
@@ -2686,36 +2766,57 @@ def _retry_locked(tries=12, delay=2.0):
         return wrapper
     return decorator
 
-def _reconcile_submitted_journal_line(
-    je_name: str,
-    line_name: str,
-    against_voucher_type: str,
-    against_voucher: str,
-    allocated_amount: float,
-) -> float:
-    """Reconcile a submitted JE row and return the amount actually allocated."""
-    line = frappe.db.get_value(
-        "Journal Entry Account",
-        line_name,
-        [
-            "account", "party_type", "party", "exchange_rate", "is_advance",
-            "debit_in_account_currency", "credit_in_account_currency",
-        ],
-        as_dict=True,
-    )
-    if not line:
+def _locked_allocation(je_name, line_name, against_voucher_type, against_voucher, allocated_amount,
+                       order_id, refund):
+    """Rebuild ERPNext arguments from current data under journal -> target -> detail locks."""
+    journal = frappe.db.sql("""
+        SELECT company FROM `tabJournal Entry` WHERE name=%s AND docstatus=1 FOR UPDATE
+    """, (je_name,))
+    if not journal:
         return 0.0
-
-    if flt(line.credit_in_account_currency) > 0:
-        dr_or_cr = "credit_in_account_currency"
-        available = flt(line.credit_in_account_currency)
-    elif flt(line.debit_in_account_currency) > 0:
-        dr_or_cr = "debit_in_account_currency"
-        available = flt(line.debit_in_account_currency)
+    company = journal[0][0]
+    if against_voucher_type == "Sales Invoice":
+        target = frappe.db.sql("""
+            SELECT customer, debit_to, currency, outstanding_amount, amazon_order_id, is_return
+              FROM `tabSales Invoice`
+             WHERE name=%s AND company=%s AND docstatus=1 FOR UPDATE
+        """, (against_voucher, company), as_dict=True)
+    elif against_voucher_type == "Journal Entry" and not refund:
+        target = frappe.db.sql("""
+            SELECT name FROM `tabJournal Entry` WHERE name=%s AND company=%s AND docstatus=1 FOR UPDATE
+        """, (against_voucher, company))
     else:
+        raise ValueError("Unexpected Amazon settlement target")
+    if not target:
         return 0.0
 
-    apply = min(flt(allocated_amount), available)
+    lines = frappe.db.sql("""
+        SELECT account, account_currency, party_type, party, exchange_rate, is_advance,
+               debit_in_account_currency, credit_in_account_currency
+          FROM `tabJournal Entry Account`
+         WHERE name=%s AND parent=%s AND docstatus=1 AND amazon_order_id=%s
+           AND COALESCE(reference_type, '')='' AND COALESCE(reference_name, '')='' FOR UPDATE
+    """, (line_name, je_name, order_id), as_dict=True)
+    if not lines:
+        return 0.0  # another transaction consumed or replaced this exact advance
+    line = lines[0]
+    dr_or_cr = "debit_in_account_currency" if refund else "credit_in_account_currency"
+    available = flt(line[dr_or_cr])
+    opposite = line.credit_in_account_currency if refund else line.debit_in_account_currency
+    if line.party_type != "Customer" or not line.party or available <= 0 or flt(opposite):
+        raise ValueError(f"Unexpected settlement row {line_name} for {order_id}")
+
+    if against_voucher_type == "Sales Invoice":
+        si = target[0]
+        # Legacy MFN invoices can have a blank ID and were matched through their Sales Order.
+        if (si.customer != line.party or si.debit_to != line.account or si.currency != line.account_currency
+                or bool(si.is_return) != refund or (si.amazon_order_id and si.amazon_order_id != order_id)):
+            raise ValueError(f"Settlement row {line_name} no longer matches {against_voucher} for {order_id}")
+        outstanding = flt(si.outstanding_amount) * (-1 if refund else 1)
+    else:
+        outstanding = _live_reclass_debit_remaining(against_voucher, order_id, line.account, line.party)
+
+    apply = min(flt(allocated_amount), available, outstanding)
     if apply < 0.01:
         return 0.0
 
@@ -2737,20 +2838,49 @@ def _reconcile_submitted_journal_line(
         "difference_amount": 0,
     })
 
-    try:
-        reconcile_against_document([args])
+    reconcile_against_document([args])
+    return apply
+
+
+def _reconcile_submitted_journal_line(
+    je_name: str,
+    line_name: str,
+    against_voucher_type: str,
+    against_voucher: str,
+    allocated_amount: float,
+    *,
+    order_id: str,
+    refund: bool = False,
+) -> float:
+    """Retry only pre-commit conflicts. A lost commit response has an unknown outcome."""
+    # End the discovery snapshot before ERPNext loads the journal with a plain SELECT.
+    # The callers have finished any preceding posting in its own transaction.
+    frappe.db.commit()
+    for attempt in range(3):
+        try:
+            applied = _locked_allocation(
+                je_name, line_name, against_voucher_type, against_voucher, allocated_amount, order_id, refund
+            )
+        except JobTimeoutException:
+            raise
+        except Exception as exc:
+            _rollback_for_error()
+            if attempt < 2 and (isinstance(exc, frappe.TimestampMismatchError) or _is_retryable_lock_error(exc)):
+                _sleep_with_db_check(1 + attempt)
+                continue
+            _log_error_resilient(
+                f"Amazon Settlement Reconciliation {je_name} -> {against_voucher}",
+                frappe.get_traceback(),
+            )
+            return 0.0
+        finally:
+            frappe.flags.ignore_party_validation = False
+
+        # Release locks even for a consumed row or closed invoice. Do not retry a
+        # failed commit here or run another repair against an uncertain balance.
         frappe.db.commit()
-        return apply
-    except Exception:
-        _rollback_for_error()
-        _log_error_resilient(
-            f"Amazon Settlement Reconciliation {je_name} -> {against_voucher}",
-            frappe.get_traceback(),
-        )
-        return 0.0
-    finally:
-        # reconcile_against_document sets this flag and only clears it on success.
-        frappe.flags.ignore_party_validation = False
+        return applied
+
 
 def _reclass_cheque_no(rpt_id: str, order_id: str) -> str:
     """Current deterministic cheque_no for one receivable reclassification per report+order."""
@@ -2839,7 +2969,9 @@ def _finish_pending_reclassification(
         return False
 
     print(f"[SETT] Resuming reconciliation of {je_name} -> {reclass_name} for {order_id}")
-    return bool(_reconcile_submitted_journal_line(je_name, line.name, "Journal Entry", reclass_name, apply))
+    return bool(_reconcile_submitted_journal_line(
+        je_name, line.name, "Journal Entry", reclass_name, apply, order_id=order_id
+    ))
 
 def _reclassify_legacy_receivable_mismatch_sale(
     rpt_id: str,
@@ -2961,6 +3093,8 @@ def _reclassify_legacy_receivable_mismatch_sale(
             if reclass_index is not None:
                 reclass_index[reclass_ref] = frappe._dict(name=reclass_name, cheque_no=reclass_ref, docstatus=1)
             print(f"[SETT] Reclassified legacy Amazon settlement {order_id}: {settlement_je} -> {reclass_name} -> {si_name}")
+        except JobTimeoutException:
+            raise
         except Exception:
             frappe.db.rollback()
             frappe.log_error(
@@ -2971,7 +3105,7 @@ def _reclassify_legacy_receivable_mismatch_sale(
 
     # Consume the original unallocated settlement credit against the reclassification JE.
     return bool(_reconcile_submitted_journal_line(
-        settlement_je, settlement_line.name, "Journal Entry", reclass_name, apply
+        settlement_je, settlement_line.name, "Journal Entry", reclass_name, apply, order_id=order_id
     ))
 
 MFN_FINANCE_REPAIR_REMARK = "Amazon MFN Financial Events repair"
@@ -3023,6 +3157,8 @@ def _mark_mfn_manual_review(order_id: str, si_name: str, reason: str) -> None:
         row.remarks = remarks[:1000]
         row.save(ignore_permissions=True)
         frappe.db.commit()
+    except JobTimeoutException:
+        raise
     except Exception:
         _rollback_for_error()
         _log_error_resilient(
@@ -3073,7 +3209,7 @@ def _reconcile_existing_mfn_postage_credit(
         if apply < 0.01:
             continue
         applied = _reconcile_submitted_journal_line(
-            row.je_name, row.name, "Sales Invoice", si.name, apply
+            row.je_name, row.name, "Sales Invoice", si.name, apply, order_id=order_id
         )
         if applied >= 0.01:
             applied_total += applied
@@ -3311,6 +3447,8 @@ def _post_exact_mfn_financial_event_repair(
             f"{ar_credit_needed:.2f} -> {si_name}; net signed components {net_missing_effect:+.2f}"
         )
         return True
+    except JobTimeoutException:
+        raise
     except Exception:
         _rollback_for_error()
         _log_error_resilient(
@@ -3358,7 +3496,9 @@ def _pick_refund_debit_line(je_name: str, order_id: str, order_rows: list[dict],
     return None
 
 
-def _allocate_separate_fee_orders_in_report(rpt_id: str, repo: AmazonRepository, order_groups: dict) -> None:
+def _allocate_separate_fee_orders_in_report(
+    rpt_id: str, repo: AmazonRepository, order_groups: dict, *, deadline=None, resume=(0, 0)
+) -> None:
     """Run the separate-fee allocation for every Separate-Fee AFN order present in this report."""
     order_ids = [oid for oid in order_groups.keys() if _is_canonical_amazon_order_id(oid)]
     if not order_ids:
@@ -3378,24 +3518,27 @@ def _allocate_separate_fee_orders_in_report(rpt_id: str, repo: AmazonRepository,
     if not marked:
         return
     print(f"[SETT] {rpt_id}: {len(marked)} Separate-Fee AFN order(s) in report; allocating fee credit")
-    for row in marked:
+    for order_id in _late_orders(order_groups, (row.amazon_order_id for row in marked), 1, deadline, resume):
         try:
             result = _allocate_afn_fee_credit_for_order(
-                row.amazon_order_id, company=repo.amz_setting.company, settings=repo.amz_setting,
-                report_id=rpt_id, report_rows=order_groups.get(row.amazon_order_id),
+                order_id, company=repo.amz_setting.company, settings=repo.amz_setting,
+                report_id=rpt_id, report_rows=order_groups.get(order_id),
             )
             print(
-                f"[SETT][AFN-FEE] {row.amazon_order_id}: {result.status} "
+                f"[SETT][AFN-FEE] {order_id}: {result.status} "
                 f"invoice={result.get('applied_to_invoice', 0)} settlement={result.get('applied_to_settlement', 0)} "
                 f"{result.reason}"
             )
+        except JobTimeoutException:
+            raise
         except Exception:
             _rollback_for_error()
-            _log_error_resilient(f"Amazon AFN fee allocation {row.amazon_order_id}", frappe.get_traceback())
+            _log_error_resilient(f"Amazon AFN fee allocation {order_id}", frappe.get_traceback())
 
 
 def allocate_late_documents_for_settlement(
-    rpt_id: str, repo: AmazonRepository, order_groups: dict, settlement_ccy: str, post_dt: str
+    rpt_id: str, repo: AmazonRepository, order_groups: dict, settlement_ccy: str, post_dt: str,
+    *, deadline=None, resume=(0, 0),
 ):
     """Late-link documents and conservatively repair only source-proven MFN invoice defects."""
     je_name = frappe.db.get_value(
@@ -3452,7 +3595,7 @@ def allocate_late_documents_for_settlement(
         f"existing_report_cns={len(existing_report_cn_by_order)}"
     )
 
-    for order_id in sale_candidate_ids:
+    for order_id in _late_orders(order_groups, sale_candidate_ids, 0, deadline, resume):
         sales_total_native = sales_totals.get(order_id, 0.0)
         positive_net_credit = max(sales_total_native, 0.0)
         order_rows = order_groups.get(order_id, [])
@@ -3504,10 +3647,12 @@ def allocate_late_documents_for_settlement(
                 reconciliation_attempted = True
                 if line.party == si.customer and line.account == si.debit_to:
                     applied = _reconcile_submitted_journal_line(
-                        je_name, line.name, "Sales Invoice", si_name, apply
+                        je_name, line.name, "Sales Invoice", si_name, apply, order_id=order_id
                     )
-                    if applied >= 0.01:
-                        referenced_invoice_pairs.add((si_name, order_id))
+                    if applied < 0.01:
+                        # A failed or stale allocation is not evidence of missing MFN fees.
+                        continue
+                    referenced_invoice_pairs.add((si_name, order_id))
                 else:
                     fulfillment_channel = (get_sales_order_context(order_id).fulfillment_channel or "").upper()
                     _reclassify_legacy_receivable_mismatch_sale(
@@ -3532,11 +3677,11 @@ def allocate_late_documents_for_settlement(
     # Separate-fee AFN orders in this report: apply the fee JE credit to the submitted SI and
     # then to this order's negative-sale settlement debits (any report). Legacy net-invoice
     # orders never enter this loop; monetary settlement output above is unchanged.
-    _allocate_separate_fee_orders_in_report(rpt_id, repo, order_groups)
+    _allocate_separate_fee_orders_in_report(rpt_id, repo, order_groups, deadline=deadline, resume=resume)
 
     # Refund handling is intentionally preserved: Credit Note creation is independent of whether
     # an old settlement debit is still available for allocation.
-    for order_id in refund_candidate_ids:
+    for order_id in _late_orders(order_groups, refund_candidate_ids, 2, deadline, resume):
         refund_total_native = refund_totals[order_id]
         order_rows = order_groups.get(order_id, [])
         first_row = order_rows[0] if order_rows else {}
@@ -3603,7 +3748,7 @@ def allocate_late_documents_for_settlement(
             applied = 0.0
             if line.party == cn.customer and line.account == cn.debit_to:
                 applied = _reconcile_submitted_journal_line(
-                    je_name, line.name, "Sales Invoice", cn_name, requested_apply
+                    je_name, line.name, "Sales Invoice", cn_name, requested_apply, order_id=order_id, refund=True
                 )
                 if applied >= 0.01:
                     referenced_invoice_pairs.add((cn_name, order_id))
